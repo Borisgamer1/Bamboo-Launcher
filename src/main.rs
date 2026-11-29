@@ -3,12 +3,15 @@ use bamboo_launcher::config::{self, LauncherSettings};
 use bamboo_launcher::download::Downloader;
 use bamboo_launcher::doctor;
 use bamboo_launcher::install::{
-    InstallEvent, InstallOptions, InstallReport, InstallStep, Installer, RepairReport,
+    version_is_verified, InstallEvent, InstallOptions, InstallReport, InstallStep, Installer,
+    RepairReport,
 };
 use bamboo_launcher::instances::InstanceManager;
 use bamboo_launcher::java::{self, JavaRuntime};
 use bamboo_launcher::launcher::{self, Account, LaunchOptions, LaunchPlan};
-use bamboo_launcher::loader::{LoaderInstall, LoaderInstaller, LoaderUpdate};
+use bamboo_launcher::loader::{
+    parse_loader_profile_id, InstalledLoader, LoaderInstall, LoaderInstaller, LoaderUpdate,
+};
 use bamboo_launcher::modpack::ModpackImporter;
 use bamboo_launcher::mods::{
     self, install_plan, plan_install, AnyProvider, Loader, ModLedger, ModProvider, ModSource,
@@ -100,13 +103,14 @@ async fn main() -> anyhow::Result<()> {
         "install" => {
             let version_id = args.get(1).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Nutzung: bamboo-launcher install <version> [--no-assets] [--no-java] [--refresh-manifest]"
+                    "Nutzung: bamboo-launcher install <version> [--no-assets] [--no-java] [--refresh-manifest] [--verify-sidecars]"
                 )
             })?;
             let options = InstallOptions {
                 assets: !has_flag(&args, "--no-assets"),
                 java: !has_flag(&args, "--no-java"),
                 refresh_manifest: has_flag(&args, "--refresh-manifest"),
+                verify_sidecars: has_flag(&args, "--verify-sidecars"),
             };
             let installer = Installer::new(config::default_cache_dir());
             println!(
@@ -129,6 +133,27 @@ async fn main() -> anyhow::Result<()> {
             let version_id = args
                 .get(1)
                 .ok_or_else(|| anyhow::anyhow!("Nutzung: bamboo-launcher repair <version>"))?;
+            // Fehlt das Profil-JSON oder ist es unlesbar, lässt es sich bei
+            // einem Loader aus der ID neu erzeugen: Loader-Version und
+            // Minecraft-Version stehen darin.
+            if version::resolve_version(&settings.game_root, version_id).is_err() {
+                if let Some(profile) = loader_profile_hint(&settings.game_root, version_id) {
+                    println!(
+                        "[repair] Profil fehlt – {} {} für Minecraft {} wird neu erzeugt ...",
+                        profile.loader.label(),
+                        profile.loader_version,
+                        profile.minecraft_version
+                    );
+                    LoaderInstaller::new(config::default_cache_dir())
+                        .install(
+                            &settings.game_root,
+                            &profile.minecraft_version,
+                            profile.loader,
+                            Some(&profile.loader_version),
+                        )
+                        .await?;
+                }
+            }
             let installer = Installer::new(config::default_cache_dir())
                 .with_java_path(settings.java_path.clone());
             println!(
@@ -198,6 +223,17 @@ struct Prepared {
     log_path: Option<PathBuf>,
 }
 
+/// Sucht zu einer Loader-Profil-ID die passende installierte Basisversion, um
+/// ein fehlendes Profil neu erzeugen zu können. Fabric und Quilt enden auf
+/// `-<minecraft>`, Forge beginnt damit, NeoForge passt zu jeder Version mit
+/// derselben Nummer – deshalb werden alle installierten Versionen probiert.
+fn loader_profile_hint(game_root: &Path, version_id: &str) -> Option<InstalledLoader> {
+    version::list_installed_versions(game_root)
+        .ok()?
+        .iter()
+        .find_map(|minecraft| parse_loader_profile_id(version_id, minecraft))
+}
+
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|argument| argument == flag)
@@ -224,10 +260,13 @@ async fn prepare(
             .unwrap_or_else(|| Account::offline(OFFLINE_USER)),
     };
 
-    // Fehlt die Basisversion beim Start, lädt der Launcher sie nach, statt den
-    // Start mit „nicht installiert“ abzulehnen.
+    // Fehlt die Basisversion oder ist sie unvollständig, lädt der Launcher sie
+    // nach, statt den Start mit „nicht installiert“ abzulehnen. Geprüft wird die
+    // ganze Version (JSON, Client-JAR, Libraries, Natives) und die SHA-1-Summe
+    // der Dateien, die der Start wirklich liest.
+    let verified = version_is_verified(game_root, version_id).await;
     let resolved = match version::resolve_version(game_root, version_id) {
-        Ok(resolved) if !require_java || resolved.client_jar.is_file() => resolved,
+        Ok(resolved) if !require_java || verified => resolved,
         other => {
             if !require_java {
                 other?
@@ -1288,6 +1327,12 @@ fn print_repair_report(report: &RepairReport) {
         .map_or(0, |java| java.download.downloaded);
 
     println!();
+    if report.reinstalled_base {
+        println!(
+            "[repair] Version {} fehlte – vollständig von Mojang installiert.",
+            report.version_id
+        );
+    }
     if install.downloaded_files() == 0 {
         println!(
             "[repair] Version {} ist vollständig – nichts nachgeladen.",
@@ -1312,10 +1357,22 @@ fn print_repair_report(report: &RepairReport) {
             java.java_path.display()
         );
     }
+    if install.repaired_files() > 0 {
+        println!(
+            "[repair] Beschädigt und ersetzt: {} Dateien",
+            install.repaired_files()
+        );
+    }
     if let Some(assets) = &install.assets {
         println!(
             "[repair] Assets: {} Objekte (Index {})",
             assets.objects, assets.index_id
+        );
+    }
+    if report.natives_extracted > 0 {
+        println!(
+            "[repair] Natives: {} Dateien frisch entpackt",
+            report.natives_extracted
         );
     }
     println!(
@@ -1331,8 +1388,10 @@ fn print_install_report(report: &InstallReport) {
         println!("[install] Versions-JSON geladen");
     }
     println!(
-        "[install] Dateien: {} geladen, {} übersprungen",
-        report.files.downloaded, report.files.skipped
+        "[install] Dateien: {} geladen, {} übersprungen, {} ersetzt",
+        report.files.downloaded,
+        report.files.skipped,
+        report.repaired_files()
     );
     if let Some(assets) = &report.assets {
         println!(
@@ -1369,7 +1428,9 @@ fn print_help() {
     );
     println!("  session                       Gespeicherte Sitzung anzeigen");
     println!("  install <version>             Version vollständig herunterladen");
-    println!("  repair <version>              Fehlende Dateien einer Installation nachladen");
+    println!(
+        "  repair <version>              Installation prüfen und beschädigte Dateien neu laden"
+    );
     println!("  java                          Gefundene Java-Installationen anzeigen");
     println!("  versions                      Installierte Minecraft-Versionen auflisten");
     println!("  instances                     Angelegte Instanzen auflisten");
@@ -1397,6 +1458,7 @@ fn print_help() {
     println!("  --no-assets         Assets überspringen");
     println!("  --no-java           Java-Runtime nicht herunterladen");
     println!("  --refresh-manifest  Versions-Manifest neu laden");
+    println!("  --verify-sidecars   Maven-Prüfsummen auch für Loader-Libraries abfragen");
     println!();
     println!("Mod- und Loader-Optionen:");
     println!("  --source <quelle>      modrinth (Standard) oder curseforge");

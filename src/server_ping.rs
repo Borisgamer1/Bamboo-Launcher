@@ -4,6 +4,12 @@
 //! IPv4 zuerst verbunden: ein IPv6-Ziel ohne Route darf den Ping nicht
 //! auffressen. Auch die Antwort hat ein eigenes Limit – ein Port, der die
 //! Verbindung annimmt und dann schweigt, blockiert die Oberfläche nicht mehr.
+//!
+//! Ohne ausdrücklichen Port fragt der Ping zuerst den SRV-Record
+//! `_minecraft._tcp.<host>` ab. Große Netzwerke wie `hypixel.net` oder
+//! `2b2t.org` haben keinen A-Record auf Port 25565; ohne SRV sähen sie offline
+//! aus. Die Abfrage läuft über DNS-over-HTTPS, weil der Systemauflöser von
+//! Rust keine SRV-Records liefert. Schlägt sie fehl, wird direkt verbunden.
 
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -14,6 +20,8 @@ const DNS_BUDGET: Duration = Duration::from_secs(2);
 const CONNECT_BUDGET: Duration = Duration::from_secs(2);
 const RESPONSE_BUDGET: Duration = Duration::from_secs(3);
 const TOTAL_BUDGET: Duration = Duration::from_secs(6);
+const SRV_BUDGET: Duration = Duration::from_secs(2);
+const DNS_OVER_HTTPS: &str = "https://cloudflare-dns.com/dns-query";
 
 /// Pingt eine Adresse (`host`, `host:port` oder `[::1]:port`).
 pub async fn ping(address: &str) -> Result<Value, String> {
@@ -23,19 +31,19 @@ pub async fn ping(address: &str) -> Result<Value, String> {
 }
 
 async fn ping_within(address: &str) -> Result<Value, String> {
-    let (host, port) = split_address(address);
-    if host.trim().is_empty() {
+    let target = split_address(address);
+    if target.host.trim().is_empty() {
         return Err("Keine Adresse".to_string());
     }
 
-    let mut stream = connect(&host, port).await?;
+    let mut stream = connect(&target).await?;
 
     let mut handshake = Vec::new();
     write_varint(&mut handshake, 0x00);
     write_varint(&mut handshake, 767);
-    write_varint(&mut handshake, host.len() as i32);
-    handshake.extend_from_slice(host.as_bytes());
-    handshake.extend_from_slice(&port.to_be_bytes());
+    write_varint(&mut handshake, target.host.len() as i32);
+    handshake.extend_from_slice(target.host.as_bytes());
+    handshake.extend_from_slice(&target.port.to_be_bytes());
     write_varint(&mut handshake, 1);
     let mut packet = Vec::new();
     write_varint(&mut packet, handshake.len() as i32);
@@ -65,7 +73,17 @@ async fn ping_within(address: &str) -> Result<Value, String> {
     }))
 }
 
-fn split_address(address: &str) -> (String, u16) {
+/// Ziel eines Pings: der Name aus dem Handshake, der Port und ob der Nutzer
+/// diesen Port selbst geschrieben hat. Nur ohne ausdrücklichen Port gilt der
+/// SRV-Record, so schreibt es auch Minecraft.
+#[derive(Debug, PartialEq, Eq)]
+struct Target {
+    host: String,
+    port: u16,
+    explicit_port: bool,
+}
+
+fn split_address(address: &str) -> Target {
     let address = address.trim();
     if let Some(rest) = address.strip_prefix('[') {
         if let Some((host, tail)) = rest.split_once(']') {
@@ -73,7 +91,11 @@ fn split_address(address: &str) -> (String, u16) {
                 .strip_prefix(':')
                 .and_then(|port| port.parse().ok())
                 .unwrap_or(25565);
-            return (host.to_string(), port);
+            return Target {
+                host: host.to_string(),
+                port,
+                explicit_port: tail.starts_with(':'),
+            };
         }
     }
     match address.rsplit_once(':') {
@@ -82,13 +104,106 @@ fn split_address(address: &str) -> (String, u16) {
                 && !port.is_empty()
                 && port.chars().all(|ch| ch.is_ascii_digit()) =>
         {
-            (host.to_string(), port.parse().unwrap_or(25565))
+            Target {
+                host: host.to_string(),
+                port: port.parse().unwrap_or(25565),
+                explicit_port: true,
+            }
         }
-        _ => (address.to_string(), 25565),
+        _ => Target {
+            host: address.to_string(),
+            port: 25565,
+            explicit_port: false,
+        },
     }
 }
 
-async fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
+async fn connect(target: &Target) -> Result<TcpStream, String> {
+    let mut candidates: Vec<(String, u16)> = Vec::new();
+    if !target.explicit_port {
+        if let Some(record) = resolve_srv(&target.host).await {
+            candidates.push(record);
+        }
+    }
+    candidates.push((target.host.clone(), target.port));
+
+    let mut last_error = "Verbindung fehlgeschlagen".to_string();
+    for (host, port) in candidates {
+        match connect_host(&host, port).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+/// SRV-Record über DNS-over-HTTPS. Best effort: jeder Fehler bedeutet nur,
+/// dass der Ping ohne Weiterleitung versucht wird.
+async fn resolve_srv(host: &str) -> Option<(String, u16)> {
+    if host.parse::<std::net::IpAddr>().is_ok() || host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(SRV_BUDGET)
+        .user_agent(concat!("BambooLauncher/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()?;
+    let answer: Value = client
+        .get(DNS_OVER_HTTPS)
+        .query(&[("name", format!("_minecraft._tcp.{host}")), ("type", "SRV".to_string())])
+        .header(reqwest::header::ACCEPT, "application/dns-json")
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    parse_srv_answer(&answer)
+}
+
+/// Wählt aus einer DoH-Antwort den SRV-Record mit der kleinsten Priorität
+/// (bei Gleichstand das größere Gewicht). Ein Ziel `.` heißt „kein Dienst“.
+fn parse_srv_answer(answer: &Value) -> Option<(String, u16)> {
+    let records = answer.get("Answer")?.as_array()?;
+    let mut best: Option<(u16, u16, String, u16)> = None;
+    for record in records {
+        if record.get("type").and_then(Value::as_u64) != Some(33) {
+            continue;
+        }
+        let Some(data) = record.get("data").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut parts = data.split_whitespace();
+        let (Some(priority), Some(weight), Some(port), Some(target)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(priority), Ok(weight), Ok(port)) =
+            (priority.parse::<u16>(), weight.parse::<u16>(), port.parse::<u16>())
+        else {
+            continue;
+        };
+        let target = target.trim_end_matches('.').to_string();
+        if target.is_empty() || target == "." {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some((best_priority, best_weight, _, _)) => {
+                priority < *best_priority || (priority == *best_priority && weight > *best_weight)
+            }
+        };
+        if better {
+            best = Some((priority, weight, target, port));
+        }
+    }
+    best.map(|(_, _, target, port)| (target, port))
+}
+
+async fn connect_host(host: &str, port: u16) -> Result<TcpStream, String> {
     let resolved = tokio::time::timeout(DNS_BUDGET, tokio::net::lookup_host((host, port)))
         .await
         .map_err(|_| "Namensauflösung zu langsam".to_string())?
@@ -212,13 +327,63 @@ mod tests {
     fn splits_hosts_ports_and_ipv6() {
         assert_eq!(
             split_address("play.example.com"),
-            ("play.example.com".to_string(), 25565)
+            Target {
+                host: "play.example.com".to_string(),
+                port: 25565,
+                explicit_port: false,
+            }
         );
         assert_eq!(
             split_address(" 1.2.3.4:25566 "),
-            ("1.2.3.4".to_string(), 25566)
+            Target {
+                host: "1.2.3.4".to_string(),
+                port: 25566,
+                explicit_port: true,
+            }
         );
-        assert_eq!(split_address("[::1]:25567"), ("::1".to_string(), 25567));
-        assert_eq!(split_address("::1"), ("::1".to_string(), 25565));
+        assert_eq!(
+            split_address("[::1]:25567"),
+            Target {
+                host: "::1".to_string(),
+                port: 25567,
+                explicit_port: true,
+            }
+        );
+        assert_eq!(
+            split_address("::1"),
+            Target {
+                host: "::1".to_string(),
+                port: 25565,
+                explicit_port: false,
+            }
+        );
+    }
+
+    #[test]
+    fn takes_the_srv_record_with_the_lowest_priority() {
+        let answer = json!({
+            "Status": 0,
+            "Answer": [
+                { "name": "_minecraft._tcp.example.com", "type": 33, "data": "10 5 25566 backup.example.com." },
+                { "name": "_minecraft._tcp.example.com", "type": 33, "data": "0 5 25565 play.example.com." },
+                { "name": "_minecraft._tcp.example.com", "type": 33, "data": "0 1 25567 slow.example.com." },
+                { "name": "_minecraft._tcp.example.com", "type": 5, "data": "play.example.com." }
+            ]
+        });
+        assert_eq!(
+            parse_srv_answer(&answer),
+            Some(("play.example.com".to_string(), 25565))
+        );
+    }
+
+    #[test]
+    fn ignores_missing_or_unavailable_srv_records() {
+        assert_eq!(parse_srv_answer(&json!({ "Status": 3 })), None);
+        assert_eq!(
+            parse_srv_answer(&json!({
+                "Answer": [{ "type": 33, "data": "0 0 0 ." }]
+            })),
+            None
+        );
     }
 }

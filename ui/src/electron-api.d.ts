@@ -240,6 +240,13 @@ export interface RepairProfilePayload {
   folderName?: string
 }
 
+/** Progress while a version is installed or repaired (JSON, JARs, assets, Java). */
+export interface InstanceInstallProgress {
+  folderName: string
+  percent: number
+  label: string
+}
+
 export interface ChangeInstanceVersionPayload {
   folderName: string
   mcVersion: string
@@ -876,6 +883,7 @@ export interface InstancesApi {
   getProfiles(): Promise<InstanceProfileRecord[] | null>
   saveProfiles(profiles: InstanceProfileRecord[]): Promise<boolean>
   onLaunchRequest(callback: (folderName: string) => void): Unsubscribe
+  onInstallProgress(callback: (data: InstanceInstallProgress) => void): Unsubscribe
 }
 
 

@@ -4,13 +4,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use bamboo_launcher::config;
-use bamboo_launcher::install::{InstallOptions, Installer};
+use bamboo_launcher::install::{InstallEvent, Installer};
 use bamboo_launcher::instances::{validate_instance_name, InstanceManager};
 use bamboo_launcher::loader::LoaderInstaller;
 use bamboo_launcher::mods::Loader;
 use bamboo_launcher::safe_fs;
 use serde_json::{json, Value};
-use tauri::State;
+use tauri::{AppHandle, Emitter, Manager, State};
 use zip::write::SimpleFileOptions;
 
 use crate::ipc::{self, LauncherState};
@@ -120,12 +120,17 @@ pub fn clone_instance(data: Value) -> Value {
     }
 }
 
-/// Reinstalls the loader profile, then repairs libraries and assets.
+/// Repariert eine Instanz vollständig: zuerst das Loader-Profil (falls eines
+/// gewünscht), dann die gesamte Installation.
 ///
-/// The loader comes first because a broken loader profile is what "repair"
-/// usually means; a missing version profile is installed instead of reported.
+/// Die Reparatur prüft die Versions-JSON-Kette, das Client-JAR, jede Library
+/// von Basis und Modloader gegen Größe und SHA-1, alle Asset-Objekte anhand
+/// ihres Hashes und die Java-Runtime. Beschädigte Dateien werden gelöscht und
+/// neu geladen; die Natives entstehen frisch aus den geprüften Archiven. Eine
+/// fehlende Basisversion wird von Mojang installiert, statt einen Fehler zu
+/// melden. Der Fortschritt läuft über `instance-install-progress`.
 #[tauri::command]
-pub async fn repair_instance(data: Value) -> Value {
+pub async fn repair_instance(app: AppHandle, data: Value) -> Value {
     let settings = ipc::load_rust_settings();
     let root = settings.game_root;
     let folder = data
@@ -140,6 +145,21 @@ pub async fn repair_instance(data: Value) -> Value {
         .trim();
     if minecraft.is_empty() {
         return json!({"success": false, "code": "invalid", "error": "Keine Minecraft-Version angegeben."});
+    }
+
+    // Eine laufende Instanz hält ihre JARs und DLLs offen. Die Reparatur
+    // ersetzt genau diese Dateien – Windows verweigert das Löschen dann mitten
+    // im Lauf. Lieber vorher klar abbrechen als halb reparieren.
+    if !folder.is_empty()
+        && app
+            .try_state::<LauncherState>()
+            .is_some_and(|state| state.is_instance_running(folder))
+    {
+        return json!({
+            "success": false,
+            "code": "running",
+            "error": "Die Instanz läuft. Beende das Spiel, bevor du sie reparierst."
+        });
     }
 
     let instance = (!folder.is_empty())
@@ -175,29 +195,41 @@ pub async fn repair_instance(data: Value) -> Value {
     }
 
     let target = version_id.unwrap_or_else(|| minecraft.to_string());
-    let installer = Installer::new(config::default_cache_dir());
-    let repair = installer
-        .repair_version(&content_root, &target, |_| {})
-        .await;
-    let repair_error = match repair {
-        Ok(_) => return json!({"success": true}),
-        Err(error) => error,
+    let progress_app = app.clone();
+    let progress_folder = folder.to_string();
+    let progress_version = minecraft.to_string();
+    let listener = move |event: InstallEvent| {
+        let percent = if event.progress.total == 0 {
+            0
+        } else {
+            (event.progress.completed * 100 / event.progress.total) as u32
+        };
+        let _ = progress_app.emit(
+            "instance-install-progress",
+            json!({
+                "folderName": progress_folder,
+                "percent": percent,
+                "label": format!("{} – {}", progress_version, event.step.label()),
+            }),
+        );
     };
 
-    let options = InstallOptions {
-        assets: true,
-        java: true,
-        refresh_manifest: false,
-    };
-    match installer
-        .install_version(&content_root, &target, &options, |_| {})
+    match Installer::new(config::default_cache_dir())
+        .repair_version(&content_root, &target, listener)
         .await
     {
-        Ok(_) => json!({"success": true}),
+        Ok(report) => json!({
+            "success": true,
+            "versionId": report.version_id,
+            "downloadedFiles": report.install.downloaded_files(),
+            "repairedFiles": report.install.repaired_files(),
+            "reinstalledBase": report.reinstalled_base,
+            "nativesExtracted": report.natives_extracted,
+        }),
         Err(error) => json!({
             "success": false,
             "code": "repair-failed",
-            "error": format!("{repair_error} / {error}"),
+            "error": error.to_string(),
         }),
     }
 }

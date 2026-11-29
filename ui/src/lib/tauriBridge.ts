@@ -165,6 +165,10 @@ const bridge = {
     saveProfiles: (profiles: unknown[]) => call<boolean>('save_profiles', { profiles }),
     onLaunchRequest: (callback: (folderName: string) => void) =>
       subscribe('bamboo:launch-instance-request', callback),
+    // Fortschritt beim Installieren/Reparieren einer Version (JSON, JARs,
+    // Assets, Java). Ohne diesen Kanal blieb der Reparatur-Balken stehen.
+    onInstallProgress: (callback: (data: unknown) => void) =>
+      subscribe('instance-install-progress', callback),
   },
 
   mods: {

@@ -55,7 +55,7 @@ export function ServerRow({ server, index, lang, editLabel, onEdit, onJoin }: Se
               <span className="text-ink-tertiary italic animate-pulse">Checking connection status...</span>
             ) : server.online === false ? (
               <span className="text-danger font-medium">
-                {lang === 'de' ? 'Server ist offline oder nicht erreichbar.' : 'Server is offline or unreachable.'}
+                {server.error || (lang === 'de' ? 'Server ist offline oder nicht erreichbar.' : 'Server is offline or unreachable.')}
               </span>
             ) : server.online === true ? (
               formatMotd(server.motd)

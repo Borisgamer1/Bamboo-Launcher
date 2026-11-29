@@ -11,11 +11,11 @@ use bamboo_launcher::doctor;
 use bamboo_launcher::download::{Downloader as FileDownloader, FileSpec};
 use bamboo_launcher::error::LauncherError;
 use bamboo_launcher::game_settings;
-use bamboo_launcher::install::{InstallEvent, InstallOptions, Installer};
+use bamboo_launcher::install::{self, InstallEvent, InstallOptions, Installer};
 use bamboo_launcher::instances::{self, InstanceManager};
 use bamboo_launcher::java;
 use bamboo_launcher::launcher::{self, Account, LaunchEvent, LaunchOptions};
-use bamboo_launcher::loader::LoaderInstaller;
+use bamboo_launcher::loader::{parse_loader_profile_id, LoaderInstaller};
 use bamboo_launcher::modpack::ModpackImporter;
 use bamboo_launcher::mods::{self, Loader};
 use bamboo_launcher::sessions;
@@ -806,6 +806,24 @@ fn merged_profiles(root: &Path) -> Vec<Value> {
     profiles
 }
 
+/// Lädt eine Version samt Client-JAR, Libraries, Assets und Java nach.
+async fn install_version_with_progress<F>(
+    root: &Path,
+    version_id: &str,
+    on_event: F,
+) -> std::result::Result<(), String>
+where
+    F: Fn(InstallEvent) + Send + Sync + 'static,
+{
+    Installer::new(config::default_cache_dir())
+        .install_version(root, version_id, &InstallOptions::default(), on_event)
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            format!("Minecraft {version_id} ließ sich nicht automatisch installieren: {error}")
+        })
+}
+
 /// Lädt die Basisversion nach, wenn sie fehlt oder unvollständig ist.
 ///
 /// Eine neue Instanz darf nicht daran scheitern, dass Minecraft noch nicht
@@ -818,16 +836,15 @@ async fn ensure_installed_version(
     version_id: &str,
     folder: &str,
 ) -> std::result::Result<(), String> {
-    if let Ok(resolved) = version::resolve_version(root, version_id) {
-        if resolved.client_jar.is_file() {
-            return Ok(());
-        }
+    // Geprüft wird die ganze Version, nicht nur das Client-JAR: eine halbe
+    // Installation würde sonst erst im Loader oder im Classpath scheitern.
+    if install::version_is_complete(root, version_id) {
+        return Ok(());
     }
 
-    let installer = Installer::new(config::default_cache_dir());
     let progress_app = app.clone();
     let progress_folder = folder.to_string();
-    let listener = move |event: InstallEvent| {
+    install_version_with_progress(root, version_id, move |event: InstallEvent| {
         let percent = if event.progress.total == 0 {
             0
         } else {
@@ -844,40 +861,145 @@ async fn ensure_installed_version(
                 "label": event.step.label(),
             }),
         );
-    };
-
-    installer
-        .install_version(root, version_id, &InstallOptions::default(), listener)
-        .await
-        .map_err(|error| {
-            format!("Minecraft {version_id} ließ sich nicht automatisch installieren: {error}")
-        })?;
-    Ok(())
+    })
+    .await
 }
 
-/// Lädt eine fehlende Basisversion vor dem Start nach.
+/// Lädt eine fehlende oder unvollständige Basisversion vor dem Start nach.
+///
+/// Geprüft wird die aufgelöste Kette aus Basisversion und Loader-Profil: die
+/// `<version>.json`, die `<version>.jar` und jede Library samt Native-Archiv.
+/// Fehlt etwas, läuft die vollständige Installation vor dem Start und der
+/// Fortschritt erscheint im normalen Startbalken.
 ///
 /// Alte Profile bringen ihre eigene Version mit; dort bleibt es beim Fehler,
 /// statt in einen fremden Spielordner zu schreiben.
 async fn ensure_version_for_launch(
+    app: &AppHandle,
     content_root: &Path,
     root: &Path,
     version_id: &str,
+    folder: &str,
+    started: u64,
 ) -> std::result::Result<(), String> {
-    if let Ok(resolved) = version::resolve_version(content_root, version_id) {
-        if resolved.client_jar.is_file() {
-            return Ok(());
-        }
+    // Vollständig plus SHA-1 von Client-JAR, Natives und Asset-Index: genau die
+    // Dateien, die ein Start liest. Alle Libraries zu hashen wäre bei jedem
+    // Start zu teuer, das macht die Reparatur.
+    if install::version_is_verified(content_root, version_id).await {
+        return Ok(());
     }
     if content_root != root {
-        return Err(format!("Version '{version_id}' ist nicht installiert."));
+        return Err(format!(
+            "Version '{version_id}' ist in diesem alten Profil unvollständig. Repariere die Instanz, um die Dateien neu zu laden."
+        ));
     }
-    Installer::new(config::default_cache_dir())
-        .install_version(root, version_id, &InstallOptions::default(), |_| {})
+
+    let progress_app = app.clone();
+    let progress_folder = folder.to_string();
+    let version = version_id.to_string();
+    install_version_with_progress(root, version_id, move |event: InstallEvent| {
+        let percent = if event.progress.total == 0 {
+            0
+        } else {
+            (event.progress.completed * 100 / event.progress.total) as u32
+        };
+        // Der Start wartet auf diesen Schritt; die Oberfläche zeigt ihn im
+        // normalen Startbalken (10–50 %), der danach weiterläuft.
+        emit_progress(
+            &progress_app,
+            &progress_folder,
+            &progress_folder,
+            10 + percent * 40 / 100,
+            &format!(
+                "Minecraft {version} wird installiert: {}",
+                event.step.label()
+            ),
+            started,
+        );
+    })
+    .await
+}
+
+/// Erzeugt ein fehlendes Loader-Profil aus den Angaben des Starts neu.
+///
+/// Der normale Installer kennt nur Vanilla-Versionen aus dem Mojang-Manifest.
+/// Ein gelöschtes oder zerstörtes Fabric-/Forge-Profil würde den Start sonst
+/// mit „nicht installiert“ beenden. Der Start-Payload nennt Loader und
+/// Minecraft-Version; fehlt die feste Loader-Version, wird sie aus der
+/// bisherigen Profil-ID übernommen, damit die Instanz auf ihrem Profil bleibt.
+async fn ensure_loader_profile(
+    app: &AppHandle,
+    root: &Path,
+    content_root: &Path,
+    version_id: &mut String,
+    folder: &str,
+    payload: &Value,
+    started: u64,
+) -> std::result::Result<(), String> {
+    // Auch ein unlesbares Profil zählt als fehlend: Sonst würde der Start an
+    // einem halb geschriebenen JSON scheitern, statt es neu zu erzeugen.
+    let readable = std::fs::read(version::version_json_path(content_root, version_id))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<version::VersionJson>(&bytes).ok())
+        .is_some();
+    if readable {
+        return Ok(());
+    }
+    let Some(loader) = payload
+        .get("modLoader")
+        .and_then(Value::as_str)
+        .and_then(Loader::parse)
+    else {
+        return Ok(());
+    };
+    // In den Profilordner eines alten Profils wird nicht geschrieben.
+    if content_root != root {
+        return Ok(());
+    }
+    let minecraft = payload
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            format!("Das Profil '{version_id}' fehlt und die Minecraft-Version ist unbekannt.")
+        })?;
+
+    let pinned = payload
+        .get("loaderVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            parse_loader_profile_id(version_id, minecraft).map(|profile| profile.loader_version)
+        });
+
+    emit_progress(
+        app,
+        folder,
+        folder,
+        8,
+        &format!("{} {minecraft} wird vorbereitet", loader.label()),
+        started,
+    );
+    let installed = LoaderInstaller::new(config::default_cache_dir())
+        .install(root, minecraft, loader, pinned.as_deref())
         .await
         .map_err(|error| {
-            format!("Minecraft {version_id} ließ sich nicht automatisch installieren: {error}")
+            format!("Das Loader-Profil '{version_id}' ließ sich nicht neu erzeugen: {error}")
         })?;
+
+    if installed.version_id != *version_id {
+        // Ohne feste Loader-Version kann ein neueres Profil entstanden sein;
+        // die Instanz wird mitgezogen, damit der nächste Start dasselbe nutzt.
+        if !folder.is_empty() {
+            manager(root)
+                .set_version(folder, &installed.version_id)
+                .map_err(|error| error.to_string())?;
+        }
+        *version_id = installed.version_id;
+    }
     Ok(())
 }
 
@@ -1576,7 +1698,7 @@ pub async fn launch_game(
         started,
     );
 
-    match prepare_and_spawn(&payload, &folder).await {
+    match prepare_and_spawn(&app, &payload, &folder, started).await {
         Ok((mut process, options_pending)) => {
             if let Some(pid) = process.pid() {
                 if let Ok(mut running) = state.running.lock() {
@@ -1653,8 +1775,10 @@ pub async fn launch_game(
 /// noch als „nicht übernommen“ markiert werden müssen (siehe
 /// `launcher::mark_options_applied`).
 async fn prepare_and_spawn(
+    app: &AppHandle,
     payload: &Value,
     folder: &str,
+    started: u64,
 ) -> Result<(launcher::GameProcess, Option<PathBuf>), String> {
     let settings = load_rust_settings();
     let root = settings.game_root.clone();
@@ -1717,7 +1841,7 @@ async fn prepare_and_spawn(
         .and_then(Value::as_str)
         .unwrap_or("1.21")
         .to_string();
-    let version_id = instance
+    let mut version_id = instance
         .as_ref()
         .and_then(instance_version_id)
         .filter(|value| !value.trim().is_empty())
@@ -1730,9 +1854,27 @@ async fn prepare_and_spawn(
         None => root.clone(),
     };
 
-    // Fehlt die Basisversion, lädt der Launcher sie nach – ein Start darf nicht
-    // daran scheitern, dass Minecraft noch nicht installiert ist.
-    ensure_version_for_launch(&content_root, &root, &version_id).await?;
+    // Fehlt nur das Loader-Profil selbst, wird es aus den Instanzangaben neu
+    // erzeugt – das kann der Vanilla-Installer nicht.
+    ensure_loader_profile(
+        app,
+        &root,
+        &content_root,
+        &mut version_id,
+        folder,
+        payload,
+        started,
+    )
+    .await?;
+    let content_root = match &instance {
+        Some(instance) => instance_content_root(&root, &instance.dir, &version_id),
+        None => root.clone(),
+    };
+
+    // Fehlt die Basisversion oder ist sie unvollständig, lädt der Launcher sie
+    // jetzt vollständig nach – ein Start darf nicht daran scheitern, dass
+    // Minecraft noch nicht installiert ist.
+    ensure_version_for_launch(app, &content_root, &root, &version_id, folder, started).await?;
     let resolved = version::resolve_version(&content_root, &version_id)
         .map_err(|error| format!("Version '{version_id}' ist nicht installiert: {error}."))?;
 

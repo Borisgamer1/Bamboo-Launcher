@@ -1,7 +1,8 @@
 //! Loader-Installation gegen einen lokalen Mock-Server: Auswahl der Version,
 //! Schreiben des Profils, Bibliotheks-Downloads und Fehlerfälle.
 
-use bamboo_launcher::download::sha1_hex;
+use bamboo_launcher::download::{sha1_hex, DownloadError};
+use bamboo_launcher::install::InstallError;
 use bamboo_launcher::instances::InstanceManager;
 use bamboo_launcher::loader::{installed_loaders, LoaderError, LoaderInstaller};
 use bamboo_launcher::mods::Loader;
@@ -472,6 +473,61 @@ async fn fabric_install_is_idempotent() {
 }
 
 #[tokio::test]
+async fn loader_libraries_without_a_manifest_hash_use_the_sidecar() {
+    let base = Arc::new(Mutex::new(String::new()));
+    let cell = Arc::clone(&base);
+    let mock = start_mock(move |request: &Request| {
+        let origin = cell.lock().unwrap().clone();
+        match request.path() {
+            "/versions/loader/1.20.1" => ok(serde_json::to_vec(&fabric_entries()).unwrap()),
+            "/versions/loader/1.20.1/0.16.10/profile/json" => ok(serde_json::to_vec(
+                &fabric_profile(&origin, "1.20.1", "0.16.10", "1.20.1"),
+            )
+            .unwrap()),
+            "/maven/net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar" => {
+                ok(LOADER_LIB.to_vec())
+            }
+            // Falsche Prüfsumme: Das Profil nennt keine, also muss der Download
+            // über das Maven-Sidecar geprüft und verworfen werden.
+            "/maven/net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar.sha1" => {
+                ok(sha1_hex(b"etwas-anderes").into_bytes())
+            }
+            "/client.jar" => ok(CLIENT_JAR.to_vec()),
+            "/vanilla-lib.jar" => ok(VANILLA_LIB.to_vec()),
+            "/fabric-extra.jar" => ok(EXTRA_LIB.to_vec()),
+            _ => not_found(),
+        }
+    })
+    .await;
+    *base.lock().unwrap() = mock.base.clone();
+
+    let root = temp_root();
+    write_base_version(&root, &mock.base, "1.20.1");
+
+    let error = installer(&mock.base)
+        .install(&root, "1.20.1", Loader::Fabric, None)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            LoaderError::Install(InstallError::Download(DownloadError::Checksum { .. }))
+        ),
+        "unerwarteter Fehler: {error}"
+    );
+    let loader_jar = root.join(
+        "libraries/net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar",
+    );
+    assert!(
+        !loader_jar.exists(),
+        "eine JAR mit falscher Prüfsumme darf nicht liegen bleiben"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn fabric_install_respects_a_pinned_loader_version() {
     let (mock, _base) = fabric_mock().await;
     let root = temp_root();
@@ -535,24 +591,36 @@ async fn fabric_rejects_a_profile_for_the_wrong_minecraft_version() {
 }
 
 #[tokio::test]
-async fn missing_base_version_is_reported_before_any_download() {
+async fn missing_base_version_is_installed_instead_of_reported() {
     let (mock, _base) = fabric_mock().await;
     let root = temp_root();
 
+    // Ohne Basisversion läuft jetzt die Vanilla-Installation vor dem Loader.
+    // Der Mock liefert sie nicht aus, deshalb endet sie mit einem
+    // Installationsfehler – aber erst nach dem Versuch und nie mit dem alten
+    // Hinweis „führe zuerst install aus“.
     for loader in [Loader::Fabric, Loader::NeoForge, Loader::Quilt] {
         let error = installer(&mock.base)
             .install(&root, "1.20.1", loader, None)
             .await
             .unwrap_err();
         assert!(
-            matches!(error, LoaderError::MissingBaseVersion(ref version) if version == "1.20.1"),
+            matches!(error, LoaderError::BaseInstall { ref version, .. } if version == "1.20.1"),
             "unerwarteter Fehler: {error}"
         );
     }
     assert!(
-        mock.paths().is_empty(),
-        "ohne Basis darf nichts geladen werden: {:?}",
+        !mock.paths().is_empty()
+            && mock
+                .paths()
+                .iter()
+                .all(|path| path == "/version_manifest_v2.json"),
+        "vor der Basis darf kein Loader-Endpunkt gefragt werden: {:?}",
         mock.paths()
+    );
+    assert!(
+        !root.join("versions").join("1.20.1").exists(),
+        "ohne Download darf kein halbes Profil liegen"
     );
 
     let _ = std::fs::remove_dir_all(&root);

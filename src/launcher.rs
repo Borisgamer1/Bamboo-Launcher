@@ -380,6 +380,30 @@ pub fn extract_natives(version: &ResolvedVersion, target: &Path) -> Result<usize
     Ok(extracted)
 }
 
+/// Entpackt die Natives einer Reparatur neu: Das vorhandene Verzeichnis wird
+/// geleert und aus den frisch geprüften Archiven befüllt.
+///
+/// Gesperrte Dateien einer laufenden Instanz bleiben stehen – Windows verweigert
+/// das Löschen, das Entpacken überspringt sie dann ebenfalls. Alles andere wird
+/// ersetzt, damit keine halben oder veralteten DLLs im `-natives`-Ordner
+/// zurückbleiben.
+pub fn refresh_natives(version: &ResolvedVersion, target: &Path) -> Result<usize> {
+    if version.natives.is_empty() {
+        return Ok(0);
+    }
+    if let Ok(entries) = std::fs::read_dir(target) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    extract_natives(version, target)
+}
+
 /// Setzt die Spielsprache in der `options.txt` des Spielverzeichnisses.
 ///
 /// Minecraft liest die Sprache nur dort; ein Kommandozeilen-Argument dafür gibt
@@ -724,10 +748,7 @@ pub fn build_launch_plan(
 
     let version = resolve_version_with_features(game_root, version_id, &platform, &features)?;
 
-    let natives_dir = game_root
-        .join("versions")
-        .join(&version.id)
-        .join(format!("{}-natives", version.id));
+    let natives_dir = crate::install::natives_dir(game_root, &version.id);
     // Auch ohne klassische Natives zeigen JVM-Argumente (jna.tmpdir,
     // SharedLibraryExtractPath) auf dieses Verzeichnis.
     std::fs::create_dir_all(&natives_dir)?;

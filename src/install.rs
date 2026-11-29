@@ -41,11 +41,6 @@ pub enum InstallError {
     #[error("Version '{0}' ist weder installiert noch im Mojang-Manifest vorhanden.")]
     VersionNotInManifest(String),
 
-    #[error(
-        "Version '{0}' ist nicht installiert. Reparieren lässt sich nur eine vorhandene Installation."
-    )]
-    VersionNotInstalled(String),
-
     #[error("Version '{0}' hat keine Download-Angabe für den Client-Jar.")]
     MissingClientJar(String),
 
@@ -100,6 +95,10 @@ pub struct InstallOptions {
     pub java: bool,
     /// Manifest-Caches ignorieren und neu laden.
     pub refresh_manifest: bool,
+    /// Für Bibliotheken ohne SHA-1 im Manifest die `.sha1`-Sidecars der
+    /// Maven-Repos abfragen – auch für bereits liegende Dateien. Die Reparatur
+    /// prüft damit Loader-Bibliotheken, deren Profil keine Prüfsumme nennt.
+    pub verify_sidecars: bool,
 }
 
 impl Default for InstallOptions {
@@ -108,6 +107,7 @@ impl Default for InstallOptions {
             assets: true,
             java: true,
             refresh_manifest: false,
+            verify_sidecars: false,
         }
     }
 }
@@ -172,6 +172,10 @@ pub struct RepairReport {
     /// Vorhandenes Java, das die Reparatur genutzt hat. Dann wurde keine
     /// Mojang-Runtime heruntergeladen.
     pub system_java: Option<JavaRuntime>,
+    /// Frisch aus den geprüften Native-Archiven entpackte Dateien.
+    pub natives_extracted: usize,
+    /// Die Version fehlte vorher ganz und wurde von Mojang bezogen.
+    pub reinstalled_base: bool,
 }
 
 impl InstallReport {
@@ -194,6 +198,16 @@ impl InstallReport {
                 .java
                 .as_ref()
                 .map_or(0, |java| java.download.downloaded)
+    }
+
+    /// Dateien, die als beschädigt erkannt und neu geladen wurden.
+    pub fn repaired_files(&self) -> usize {
+        self.files.repaired
+            + self
+                .assets
+                .as_ref()
+                .map_or(0, |assets| assets.download.repaired)
+            + self.java.as_ref().map_or(0, |java| java.download.repaired)
     }
 
     pub fn skipped_files(&self) -> usize {
@@ -292,14 +306,18 @@ impl Installer {
         );
 
         let version_json_downloaded = !version::version_json_path(game_root, version_id).is_file();
-        if version_json_downloaded {
-            self.ensure_version_chain(game_root, version_id, options.refresh_manifest, 0)
-                .await?;
-        }
+        // Immer prüfen: auch ein vorhandenes Loader-Profil braucht seine
+        // Vanilla-Basis. Fehlt ein Eltern-JSON, wird es aus dem Mojang-Manifest
+        // nachgezogen, statt die Auflösung später scheitern zu lassen.
+        self.ensure_version_chain(game_root, version_id, options.refresh_manifest, 0)
+            .await?;
 
         let resolved = version::resolve_version(game_root, version_id)?;
 
         let files = self.version_files(game_root, &resolved)?;
+        let files = self
+            .resolve_sidecar_hashes(files, options.verify_sidecars)
+            .await;
         let step_listener = Arc::clone(&listener);
         let files_report = self
             .downloader
@@ -333,10 +351,15 @@ impl Installer {
         })
     }
 
-    /// Repariert eine vorhandene Installation: Fehlende oder beschädigte
-    /// Bibliotheken, Assets und – falls nötig – die Java-Runtime werden
-    /// nachgeladen. Ein fehlendes Versions-JSON wird nicht stillschweigend
-    /// installiert; dafür ist [`Self::install_version`] zuständig.
+    /// Repariert eine Installation vollständig.
+    ///
+    /// Geprüft und bei Bedarf neu geladen werden: die Versions-JSON-Kette (fehlt
+    /// sie ganz, kommt sie samt Client-JAR von Mojang), jede Library der Basis
+    /// **und** des Modloaders gegen Größe und SHA-1, der Asset-Index und jedes
+    /// Asset-Objekt anhand seines Hashes sowie die Java-Runtime. Beschädigte
+    /// Dateien (0 Byte, falsche Größe, falscher Hash) werden vor dem Laden
+    /// entfernt, damit nie eine kaputte JAR als vorhanden zurückbleibt. Zum
+    /// Schluss werden die Natives frisch aus den geprüften Archiven entpackt.
     pub async fn repair_version<F>(
         &self,
         game_root: &Path,
@@ -347,12 +370,10 @@ impl Installer {
         F: Fn(InstallEvent) + Send + Sync + 'static,
     {
         validate_component(version_id)?;
-        if !version::version_json_path(game_root, version_id).is_file() {
-            return Err(InstallError::VersionNotInstalled(version_id.to_string()));
-        }
 
-        // Die Kette kann einen fehlenden Eltern-JSON-Fall reparieren, ohne die
-        // vorhandene Version selbst neu zu laden.
+        // Auch ohne Versions-JSON ist eine Reparatur möglich: der Installer holt
+        // das Profil (und fehlende Eltern-Profile) aus dem Mojang-Manifest.
+        let reinstalled_base = !version::version_json_path(game_root, version_id).is_file();
         let resolved = self.ensure_version_metadata(game_root, version_id).await?;
         let system_java =
             crate::java::find_java_in(game_root, self.java_path.as_deref(), resolved.java_major)
@@ -362,16 +383,34 @@ impl Installer {
             assets: true,
             java: system_java.is_none(),
             refresh_manifest: false,
+            verify_sidecars: true,
         };
         let install = self
             .install_version(game_root, version_id, &options, on_event)
             .await?;
 
+        // Nach dem Download sind die Native-Archive geprüft; das Verzeichnis
+        // wird geleert und neu befüllt, damit dort keine alten oder halben
+        // DLLs mehr liegen. Eine laufende Instanz hält ihre Dateien gesperrt –
+        // die bleiben dann stehen, der Rest wird frisch entpackt.
+        let natives_extracted = self.reinstall_natives(game_root, &resolved)?;
+
         Ok(RepairReport {
             version_id: version_id.to_string(),
             install,
             system_java,
+            natives_extracted,
+            reinstalled_base,
         })
+    }
+
+    /// Entpackt die Natives eines reparierten Profils neu.
+    fn reinstall_natives(&self, game_root: &Path, resolved: &ResolvedVersion) -> Result<usize> {
+        if resolved.natives.is_empty() {
+            return Ok(0);
+        }
+        let target = natives_dir(game_root, &resolved.id);
+        Ok(crate::launcher::refresh_natives(resolved, &target)?)
     }
 
     /// Stellt das Versions-JSON samt `inheritsFrom`-Kette sicher und liefert
@@ -405,7 +444,15 @@ impl Installer {
         validate_component(version_id)?;
 
         let path = version::version_json_path(game_root, version_id);
-        if !path.is_file() {
+        let mut json: Option<VersionJson> = match tokio::fs::read_to_string(&path).await {
+            Ok(raw) => serde_json::from_str::<VersionJson>(&raw).ok(),
+            Err(_) => None,
+        };
+
+        // Fehlt das Profil oder ist es unlesbar (etwa halb geschrieben), wird es
+        // aus dem Mojang-Manifest neu geladen. Loader-Profile stehen dort nicht;
+        // die muss der Loader-Installer neu erzeugen.
+        if json.is_none() {
             let manifest = self.version_manifest(refresh).await?;
             let entry = manifest
                 .iter()
@@ -416,17 +463,20 @@ impl Installer {
             if let Some(sha1) = &entry.sha1 {
                 spec = spec.with_sha1(sha1);
             }
+            // Ein vorhandenes, aber unlesbares Profil würde sonst als
+            // vollständig durchgehen; erst entfernen, dann neu laden.
+            let _ = tokio::fs::remove_file(&path).await;
             // Ein Fehler hier ist fatal: ohne Versions-JSON gibt es keinen Plan.
             self.downloader.download_all(vec![spec], |_| {}).await?;
+            json = tokio::fs::read_to_string(&path)
+                .await
+                .ok()
+                .and_then(|raw| serde_json::from_str::<VersionJson>(&raw).ok());
         }
 
         // Ein Loader-JSON (Forge, Fabric) erbt vom Vanilla-JSON. Fehlt die
         // Basis, wird sie aus dem Mojang-Manifest nachgezogen.
-        let parent = tokio::fs::read_to_string(&path)
-            .await
-            .ok()
-            .and_then(|raw| serde_json::from_str::<VersionJson>(&raw).ok())
-            .and_then(|json| json.inherits_from);
+        let parent = json.and_then(|json| json.inherits_from);
 
         if let Some(parent) = parent {
             if !version::version_json_path(game_root, &parent).is_file() {
@@ -510,6 +560,50 @@ impl Installer {
         }
 
         Ok(files.into_values().collect())
+    }
+
+    /// Ergänzt fehlende SHA-1-Angaben aus den `.sha1`-Sidecars der Maven-Repos.
+    ///
+    /// Loader-Profile (Fabric, Quilt) nennen für ihre Bibliotheken oft nur die
+    /// URL. Ohne Prüfsumme bliebe eine beschädigte JAR unentdeckt. Abgefragt
+    /// wird nur, was noch fehlt oder – bei einer Reparatur – jede Datei ohne
+    /// Manifest-Hash. Ein fehlendes Sidecar ist kein Fehler: dann wird wie
+    /// bisher ohne Prüfsumme geladen.
+    async fn resolve_sidecar_hashes(
+        &self,
+        files: Vec<FileSpec>,
+        every_file: bool,
+    ) -> Vec<FileSpec> {
+        let mut resolved = Vec::with_capacity(files.len());
+        for mut file in files {
+            if file.sha1.is_some() || file.urls.is_empty() {
+                resolved.push(file);
+                continue;
+            }
+            let missing = tokio::fs::metadata(&file.destination)
+                .await
+                .map(|metadata| metadata.len() == 0)
+                .unwrap_or(true);
+            if every_file || missing {
+                if let Some(sha1) = self.fetch_sidecar_sha1(&file.urls[0]).await {
+                    file.sha1 = Some(sha1);
+                }
+            }
+            resolved.push(file);
+        }
+        resolved
+    }
+
+    async fn fetch_sidecar_sha1(&self, url: &str) -> Option<String> {
+        let bytes = self
+            .downloader
+            .fetch_bytes(&[format!("{url}.sha1")])
+            .await
+            .ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let token = text.split_whitespace().next()?;
+        (token.len() == 40 && token.chars().all(|ch| ch.is_ascii_hexdigit()))
+            .then(|| token.to_ascii_lowercase())
     }
 
     // -- Assets -------------------------------------------------------------
@@ -788,6 +882,110 @@ impl Installer {
 // ---------------------------------------------------------------------------
 // Hilfen
 // ---------------------------------------------------------------------------
+
+/// Verzeichnis der entpackten Natives einer Version.
+pub fn natives_dir(game_root: &Path, version_id: &str) -> PathBuf {
+    game_root
+        .join("versions")
+        .join(version_id)
+        .join(format!("{version_id}-natives"))
+}
+
+/// Liegt die Version vollständig auf der Platte?
+///
+/// Geprüft werden Versions-JSON, Client-JAR und jede aufgelöste Library samt
+/// Native-Archiv – also genau das, was ein Start braucht. Eine 0-Byte-Datei
+/// oder eine von der Manifest-Größe abweichende Datei zählt als fehlend; der
+/// SHA-1 wird hier nicht gerechnet, das übernimmt die Reparatur.
+///
+/// Damit lässt sich vor dem Start (und vor einem Loader-Lauf) entscheiden, ob
+/// die Vanilla-Basis automatisch nachinstalliert werden muss.
+pub fn version_is_complete(game_root: &Path, version_id: &str) -> bool {
+    if !version::version_json_path(game_root, version_id).is_file() {
+        return false;
+    }
+    let Ok(resolved) = version::resolve_version(game_root, version_id) else {
+        return false;
+    };
+    if !file_present(&resolved.client_jar, None) {
+        return false;
+    }
+    resolved
+        .libraries
+        .iter()
+        .chain(resolved.natives.iter())
+        .all(|library| library.url.trim().is_empty() || file_present(&library.path, library.size))
+}
+
+/// Wie [`version_is_complete`], prüft aber zusätzlich die SHA-1-Summen der
+/// Dateien, die ein Start wirklich liest: Client-JAR, Native-Archive und den
+/// Asset-Index. Alle Libraries zu hashen wäre bei jedem Start zu teuer – dafür
+/// ist [`Installer::repair_version`] da.
+pub async fn version_is_verified(game_root: &Path, version_id: &str) -> bool {
+    if !version_is_complete(game_root, version_id) {
+        return false;
+    }
+    let Ok(resolved) = version::resolve_version(game_root, version_id) else {
+        return false;
+    };
+    if !asset_index_present(game_root, &resolved) {
+        return false;
+    }
+    if let Some(expected) = resolved
+        .client_download
+        .as_ref()
+        .and_then(|download| download.sha1.as_deref())
+    {
+        if !hash_matches(&resolved.client_jar, expected).await {
+            return false;
+        }
+    }
+    for native in &resolved.natives {
+        if let Some(expected) = native.sha1.as_deref() {
+            if !hash_matches(&native.path, expected).await {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Liegt der Asset-Index, den die Version braucht? Versionen ohne
+/// Download-Angabe (sehr alte) haben keinen Index zum Nachladen.
+fn asset_index_present(game_root: &Path, resolved: &ResolvedVersion) -> bool {
+    if resolved.asset_index.trim().is_empty()
+        || resolved
+            .asset_index_info
+            .as_ref()
+            .and_then(|info| info.url.as_deref())
+            .is_none()
+    {
+        return true;
+    }
+    game_root
+        .join("assets")
+        .join("indexes")
+        .join(format!("{}.json", resolved.asset_index))
+        .is_file()
+}
+
+async fn hash_matches(path: &Path, expected: &str) -> bool {
+    crate::download::hash_file(path)
+        .await
+        .map(|actual| actual.eq_ignore_ascii_case(expected.trim()))
+        .unwrap_or(false)
+}
+
+fn file_present(path: &Path, size: Option<u64>) -> bool {
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            metadata.is_file()
+                && metadata.len() > 0
+                && size.map_or(true, |expected| metadata.len() == expected)
+        }
+        Err(_) => false,
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 struct ManifestVersion {

@@ -28,6 +28,7 @@ import {
   completeBackgroundTask,
   failBackgroundTask,
   newBackgroundTaskId,
+  updateBackgroundTask,
 } from "../lib/backgroundTasks";
 import { instanceFolderKeyOf as instanceFolderKey, uniqueInstanceFolder } from "../lib/instanceFolders";
 import { mapProfileToInstance, type IpcProfile } from "../hooks/useInstances";
@@ -437,6 +438,15 @@ const [newInstanceModloaderVersion, setNewInstanceModloaderVersion] = useState("
       detail: lang === 'de' ? 'Version und Loader werden geprüft' : 'Checking version and loader',
       percent: 2,
     });
+    // Der Kern meldet jede geprüfte/nachgeladene Datei; ohne diese Verbindung
+    // bliebe der Balken bis zum Ende bei 2 %.
+    const stopProgress = window.electronAPI?.instances.onInstallProgress?.((progress) => {
+      if (progress.folderName !== folderName) return;
+      updateBackgroundTask(taskId, {
+        percent: typeof progress.percent === 'number' ? progress.percent : null,
+        ...(progress.label ? { detail: progress.label } : {}),
+      });
+    });
     try {
       const result = await window.electronAPI?.instances.repair?.({
         loader: instance.modloader.toLowerCase(),
@@ -464,6 +474,8 @@ const [newInstanceModloaderVersion, setNewInstanceModloaderVersion] = useState("
         type: 'error',
         message: errorMessage(error) || (lang === 'de' ? 'Reparatur fehlgeschlagen' : 'Repair failed'),
       });
+    } finally {
+      stopProgress?.();
     }
   };
 

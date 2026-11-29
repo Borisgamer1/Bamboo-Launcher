@@ -146,10 +146,11 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
           version: result.version || server.version,
           icon: result.icon || server.icon,
           online: true,
+          error: undefined,
           isPinging: false
         };
       } else {
-        return { ...server, online: false, isPinging: false, ping: 999 };
+        return { ...server, online: false, isPinging: false, ping: 999, error: result.error };
       }
     } catch {
       return { ...server, online: false, isPinging: false, ping: 999 };
@@ -205,7 +206,8 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
               id: "searched_ip_offline",
               name: search,
               ip: search,
-              motd: "§cServer is offline or unreachable.",
+              motd: `§c${result.error || "Server is offline or unreachable."}`,
+              error: result.error,
               onlinePlayers: 0,
               maxPlayers: 0,
               ping: 999,

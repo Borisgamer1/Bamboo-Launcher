@@ -15,6 +15,7 @@ use crate::error::LauncherError;
 use crate::install::{InstallError, InstallOptions, Installer};
 use crate::java;
 use crate::mods::Loader;
+use crate::version::ResolvedVersion;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
@@ -57,10 +58,12 @@ pub enum LoaderError {
     #[error("Forge bietet für Minecraft {0} keine passende Version an.")]
     NoForgeVersion(String),
 
-    #[error(
-        "Die Basisversion {0} ist nicht installiert. Führe zuerst `bamboo-launcher install {0}` aus."
-    )]
-    MissingBaseVersion(String),
+    #[error("Die Basisversion {version} ließ sich nicht installieren: {source}")]
+    BaseInstall {
+        version: String,
+        #[source]
+        source: Box<InstallError>,
+    },
 
     #[error("Java {required} oder neuer wird für den NeoForge-Installer benötigt: {source}")]
     MissingJava {
@@ -150,18 +153,24 @@ pub struct LoaderInstaller {
     cache_dir: PathBuf,
     java_path: Option<PathBuf>,
     downloader: Downloader,
+    /// Installer für die Vanilla-Basis. Fehlt sie vor einem Loader-Lauf, wird
+    /// sie damit vollständig von Mojang geladen (JSON, Client-JAR, Libraries,
+    /// Natives, Assets, Java).
+    vanilla: Installer,
 }
 
 impl LoaderInstaller {
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
+        let cache_dir = cache_dir.into();
         Self {
             fabric_meta: FABRIC_META.to_string(),
             quilt_meta: QUILT_META.to_string(),
             neoforge_maven: NEOFORGE_MAVEN.to_string(),
             forge_maven: FORGE_MAVEN.to_string(),
-            cache_dir: cache_dir.into(),
+            cache_dir: cache_dir.clone(),
             java_path: None,
             downloader: Downloader::new(),
+            vanilla: Installer::new(cache_dir),
         }
     }
 
@@ -175,15 +184,27 @@ impl LoaderInstaller {
         self.fabric_meta = fabric_meta.into().trim_end_matches('/').to_string();
         self.neoforge_maven = neoforge_maven.into().trim_end_matches('/').to_string();
         self.quilt_meta = quilt_meta.into().trim_end_matches('/').to_string();
+        // Auch die Vanilla-Installation folgt den überschriebenen Endpunkten,
+        // damit Tests (und lokale Mirrors) ohne echtes Mojang laufen.
+        self.vanilla = Installer::new(self.cache_dir.clone())
+            .with_endpoints(
+                vec![format!("{}/version_manifest_v2.json", self.fabric_meta)],
+                self.fabric_meta.clone(),
+                format!("{}/java/all.json", self.fabric_meta),
+            )
+            .with_java_path(self.java_path.clone())
+            .with_downloader(self.downloader.clone());
         self
     }
 
     pub fn with_java_path(mut self, java_path: Option<PathBuf>) -> Self {
-        self.java_path = java_path;
+        self.java_path = java_path.clone();
+        self.vanilla = self.vanilla.with_java_path(java_path);
         self
     }
 
     pub fn with_downloader(mut self, downloader: Downloader) -> Self {
+        self.vanilla = self.vanilla.with_downloader(downloader.clone());
         self.downloader = downloader;
         self
     }
@@ -369,10 +390,9 @@ impl LoaderInstaller {
         minecraft_version: &str,
         pinned: Option<&str>,
     ) -> Result<LoaderInstall> {
-        // Das Fabric-Profil erbt vom Vanilla-JSON; ohne Basis gibt es nichts
-        // aufzulösen – und der Fehler soll das sagen, statt mitten im
-        // Bibliotheks-Schreiben aufzutauchen.
-        self.base_version(game_root, minecraft_version)?;
+        // Das Fabric-Profil erbt vom Vanilla-JSON; fehlt die Basis oder ist sie
+        // unvollständig, wird sie jetzt vollständig nachinstalliert.
+        self.ensure_base_version(game_root, minecraft_version).await?;
 
         let versions_url = format!(
             "{}/versions/loader/{}",
@@ -410,7 +430,8 @@ impl LoaderInstaller {
 
         write_version_profile(game_root, id, &profile)?;
 
-        let report = Installer::new(self.cache_dir.clone())
+        let report = self
+            .vanilla
             .install_version(
                 game_root,
                 id,
@@ -418,6 +439,7 @@ impl LoaderInstaller {
                     assets: false,
                     java: false,
                     refresh_manifest: false,
+                    verify_sidecars: false,
                 },
                 |_| {},
             )
@@ -449,7 +471,7 @@ impl LoaderInstaller {
         minecraft_version: &str,
         pinned: Option<&str>,
     ) -> Result<LoaderInstall> {
-        self.base_version(game_root, minecraft_version)?;
+        self.ensure_base_version(game_root, minecraft_version).await?;
 
         let versions_url = format!(
             "{}/versions/loader/{}",
@@ -487,7 +509,8 @@ impl LoaderInstaller {
 
         write_version_profile(game_root, id, &profile)?;
 
-        let report = Installer::new(self.cache_dir.clone())
+        let report = self
+            .vanilla
             .install_version(
                 game_root,
                 id,
@@ -495,6 +518,7 @@ impl LoaderInstaller {
                     assets: false,
                     java: false,
                     refresh_manifest: false,
+                    verify_sidecars: false,
                 },
                 |_| {},
             )
@@ -522,7 +546,7 @@ impl LoaderInstaller {
         minecraft_version: &str,
         pinned: Option<&str>,
     ) -> Result<LoaderInstall> {
-        let base = self.base_version(game_root, minecraft_version)?;
+        let base = self.ensure_base_version(game_root, minecraft_version).await?;
 
         let versions = self.neoforge_versions().await?;
         let version = pick_neoforge_version(&versions, minecraft_version, pinned)?;
@@ -552,7 +576,7 @@ impl LoaderInstaller {
         minecraft_version: &str,
         pinned: Option<&str>,
     ) -> Result<LoaderInstall> {
-        let base = self.base_version(game_root, minecraft_version)?;
+        let base = self.ensure_base_version(game_root, minecraft_version).await?;
 
         let versions = self.forge_versions().await?;
         let artifact = pick_forge_version(&versions, minecraft_version, pinned)?;
@@ -648,33 +672,42 @@ impl LoaderInstaller {
         })
     }
 
-    /// Lädt die Vanilla-Basis der Version und prüft, ob sie vollständig ist.
-    /// Beide Loader erben von ihr, also muss sie vor dem Schreiben existieren.
-    fn base_version(
+    /// Stellt die Vanilla-Basis sicher, bevor ein Loader-Profil entsteht.
+    ///
+    /// Alle Loader erben von ihr. Fehlt sie oder ist sie unvollständig
+    /// (Versions-JSON, Client-JAR, Libraries, Natives), wird sie über den
+    /// normalen Installer vollständig von Mojang geladen – inklusive Assets und
+    /// Java, damit der anschließende Start keine Lücke mehr findet. Der Fehler
+    /// nennt den Installationsgrund statt den Nutzer auf ein Kommando zu
+    /// verweisen.
+    async fn ensure_base_version(
         &self,
         game_root: &Path,
         minecraft_version: &str,
-    ) -> Result<crate::version::ResolvedVersion> {
-        let base = match crate::version::resolve_version(game_root, minecraft_version) {
-            Ok(base) => base,
-            Err(LauncherError::VersionNotFound(..)) => {
-                return Err(LoaderError::MissingBaseVersion(
-                    minecraft_version.to_string(),
-                ));
+    ) -> Result<ResolvedVersion> {
+        if !crate::install::version_is_complete(game_root, minecraft_version) {
+            self.vanilla
+                .install_version(
+                    game_root,
+                    minecraft_version,
+                    &InstallOptions::default(),
+                    |_| {},
+                )
+                .await
+                .map_err(|error| LoaderError::BaseInstall {
+                    version: minecraft_version.to_string(),
+                    source: Box::new(error),
+                })?;
+            if !crate::install::version_is_complete(game_root, minecraft_version) {
+                return Err(LoaderError::BaseInstall {
+                    version: minecraft_version.to_string(),
+                    source: Box::new(InstallError::VersionNotInManifest(
+                        minecraft_version.to_string(),
+                    )),
+                });
             }
-            Err(error) => return Err(error.into()),
-        };
-        let libraries_present = base
-            .libraries
-            .iter()
-            .chain(base.natives.iter())
-            .all(|library| library.path.is_file());
-        if !base.client_jar.is_file() || !libraries_present {
-            return Err(LoaderError::MissingBaseVersion(
-                minecraft_version.to_string(),
-            ));
         }
-        Ok(base)
+        crate::version::resolve_version(game_root, minecraft_version).map_err(LoaderError::from)
     }
 
     async fn neoforge_versions(&self) -> Result<Vec<String>> {
@@ -866,6 +899,49 @@ pub fn installed_loader(game_root: &Path, version_id: &str) -> Result<Option<Ins
     Ok(scan_loader_profiles(game_root)?
         .into_iter()
         .find(|profile| profile.version_id == version_id))
+}
+
+/// Erkennt ein Loader-Profil an seiner Versions-ID.
+///
+/// Nötig, wenn genau das Profil-JSON fehlt: Dann nennt keine Datei mehr die
+/// Loader-Version, aber die ID tut es – und die Minecraft-Version kennt die
+/// Instanz. Fabric und Quilt enden auf `-<minecraft>`, Forge beginnt damit,
+/// NeoForge folgt der Minecraft-Nummer ohne führende 1.
+pub fn parse_loader_profile_id(version_id: &str, minecraft: &str) -> Option<InstalledLoader> {
+    let minecraft = minecraft.trim();
+    if minecraft.is_empty() {
+        return None;
+    }
+    let profile = |loader: Loader, loader_version: String| InstalledLoader {
+        version_id: version_id.to_string(),
+        loader,
+        loader_version,
+        minecraft_version: minecraft.to_string(),
+    };
+
+    for (prefix, loader) in [("fabric-loader-", Loader::Fabric), ("quilt-loader-", Loader::Quilt)] {
+        if let Some(rest) = version_id.strip_prefix(prefix) {
+            let loader_version = rest.strip_suffix(&format!("-{minecraft}"))?;
+            return (!loader_version.is_empty()).then(|| profile(loader, loader_version.to_string()));
+        }
+    }
+
+    if let Some(rest) = version_id.strip_prefix("neoforge-") {
+        let prefix = neoforge_prefix(minecraft)?;
+        return (rest.len() > prefix.len() && rest.starts_with(&prefix))
+            .then(|| profile(Loader::NeoForge, rest.to_string()));
+    }
+
+    let forge_prefix = format!("{minecraft}-forge-");
+    if let Some(rest) = version_id.strip_prefix(&forge_prefix) {
+        // Alte Artefakte hängen die Minecraft-Version noch einmal an
+        // (`1.7.10-forge-10.13.4.1614-1.7.10`).
+        let loader_version = rest.strip_suffix(&format!("-{minecraft}")).unwrap_or(rest);
+        return (!loader_version.is_empty())
+            .then(|| profile(Loader::Forge, loader_version.to_string()));
+    }
+
+    None
 }
 
 /// Erkennt Loader-Profile an ihrer Versions-JSON, nicht am Verzeichnisnamen –
@@ -1393,6 +1469,44 @@ mod tests {
         );
         assert!(pick_quilt_loader(&entries, "1.20.1", Some("9.9.9")).is_err());
         assert!(pick_quilt_loader(&[], "1.20.1", None).is_err());
+    }
+
+    #[test]
+    fn parses_loader_profile_ids_for_every_loader() {
+        let fabric =
+            parse_loader_profile_id("fabric-loader-0.16.10-1.20.1", "1.20.1").expect("Fabric");
+        assert_eq!(fabric.loader, Loader::Fabric);
+        assert_eq!(fabric.loader_version, "0.16.10");
+        assert_eq!(fabric.minecraft_version, "1.20.1");
+
+        let prerelease =
+            parse_loader_profile_id("fabric-loader-0.17.0-beta.1-1.20.1", "1.20.1")
+                .expect("Fabric-Prerelease");
+        assert_eq!(prerelease.loader_version, "0.17.0-beta.1");
+
+        let quilt = parse_loader_profile_id("quilt-loader-0.24.0-1.20.1", "1.20.1")
+            .expect("Quilt");
+        assert_eq!(quilt.loader, Loader::Quilt);
+        assert_eq!(quilt.loader_version, "0.24.0");
+
+        let forge = parse_loader_profile_id("1.20.1-forge-47.4.0", "1.20.1").expect("Forge");
+        assert_eq!(forge.loader, Loader::Forge);
+        assert_eq!(forge.loader_version, "47.4.0");
+        assert_eq!(
+            parse_loader_profile_id("1.7.10-forge-10.13.4.1614-1.7.10", "1.7.10")
+                .expect("altes Forge")
+                .loader_version,
+            "10.13.4.1614"
+        );
+
+        let neoforge = parse_loader_profile_id("neoforge-21.1.77", "1.21.1").expect("NeoForge");
+        assert_eq!(neoforge.loader, Loader::NeoForge);
+        assert_eq!(neoforge.loader_version, "21.1.77");
+
+        // Falsche Minecraft-Version oder Vanilla ist kein Loader-Profil.
+        assert!(parse_loader_profile_id("fabric-loader-0.16.10-1.20.1", "1.19.4").is_none());
+        assert!(parse_loader_profile_id("1.20.1", "1.20.1").is_none());
+        assert!(parse_loader_profile_id("neoforge-21.1.77", "1.20.1").is_none());
     }
 
     #[test]

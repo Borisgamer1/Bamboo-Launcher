@@ -2,7 +2,9 @@
 //!
 //! Jede Datei wird gestreamt, dabei gehasht und erst nach erfolgreicher
 //! Prüfung an ihren Zielort verschoben. Ein Abbruch hinterlässt höchstens
-//! eine `.part`-Datei, nie eine halbe JAR im Libraries-Ordner.
+//! eine `.tmp`-Datei, nie eine halbe JAR im Libraries-Ordner. Eine bereits
+//! liegende Datei, die Größe oder SHA-1 nicht erfüllt, wird vor dem Laden
+//! entfernt – so bleibt nie eine beschädigte JAR als „vorhanden“ zurück.
 
 use sha1::{Digest, Sha1};
 use std::path::{Path, PathBuf};
@@ -23,6 +25,12 @@ const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
 const BASE_DELAY: Duration = Duration::from_millis(250);
 const MAX_DELAY: Duration = Duration::from_secs(4);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Zählt temporäre Dateien pro Prozess. Zwei gleichzeitige Installationen
+/// derselben Version (zwei Instanzen starten parallel) dürfen nicht dieselbe
+/// `.tmp`-Datei beschreiben – sonst würde eine die halb geschriebene Datei der
+/// anderen umbenennen.
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum DownloadError {
@@ -151,10 +159,15 @@ pub struct DownloadReport {
     pub downloaded: usize,
     pub skipped: usize,
     pub bytes: u64,
+    /// Dateien, die vor dem Neuladen als beschädigt erkannt und entfernt wurden.
+    pub repaired: usize,
 }
 
 enum Outcome {
-    Downloaded { bytes: u64 },
+    Downloaded {
+        bytes: u64,
+        replaced: bool,
+    },
     Skipped,
 }
 
@@ -162,6 +175,7 @@ enum Outcome {
 // Downloader
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct Downloader {
     client: reqwest::Client,
     concurrency: usize,
@@ -235,6 +249,7 @@ impl Downloader {
             completed: AtomicUsize,
             downloaded: AtomicUsize,
             skipped: AtomicUsize,
+            repaired: AtomicUsize,
             bytes: AtomicU64,
         }
 
@@ -243,11 +258,8 @@ impl Downloader {
         let semaphore = Arc::new(Semaphore::new(self.concurrency));
         let mut tasks: JoinSet<Result<Outcome>> = JoinSet::new();
         let mut first_error: Option<DownloadError> = None;
-        // Bleibt für das Aufrücken nach einem Abbruch übrig; wird aufgeräumt.
-        let temp_paths: Vec<PathBuf> = files
-            .iter()
-            .map(|file| temp_path(&file.destination))
-            .collect();
+        // Bleibt für das Aufräumen nach einem Abbruch übrig.
+        let mut temp_paths: Vec<PathBuf> = Vec::with_capacity(total);
 
         for file in files {
             let permit = match semaphore.clone().acquire_owned().await {
@@ -258,13 +270,19 @@ impl Downloader {
             let attempts = self.attempts;
             let counters = Arc::clone(&counters);
             let progress = Arc::clone(&progress);
+            // Eigene Temp-Datei je Download, auch bei gleichem Ziel.
+            let temp = temp_path(&file.destination);
+            temp_paths.push(temp.clone());
             tasks.spawn(async move {
                 let _permit = permit;
-                let outcome = download_into(&client, &file, attempts).await;
+                let outcome = download_into(&client, &file, &temp, attempts).await;
                 match &outcome {
-                    Ok(Outcome::Downloaded { bytes }) => {
+                    Ok(Outcome::Downloaded { bytes, replaced }) => {
                         counters.downloaded.fetch_add(1, Ordering::Relaxed);
                         counters.bytes.fetch_add(*bytes, Ordering::Relaxed);
+                        if *replaced {
+                            counters.repaired.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     Ok(Outcome::Skipped) => {
                         counters.skipped.fetch_add(1, Ordering::Relaxed);
@@ -318,6 +336,7 @@ impl Downloader {
             downloaded: counters.downloaded.load(Ordering::Relaxed),
             skipped: counters.skipped.load(Ordering::Relaxed),
             bytes: counters.bytes.load(Ordering::Relaxed),
+            repaired: counters.repaired.load(Ordering::Relaxed),
         })
     }
 
@@ -410,6 +429,7 @@ fn backoff(attempt: u32) -> Duration {
 async fn download_into(
     client: &reqwest::Client,
     file: &FileSpec,
+    temp: &Path,
     attempts: u32,
 ) -> Result<Outcome> {
     if is_complete(&file.destination, file.size, file.sha1.as_deref()).await {
@@ -419,11 +439,24 @@ async fn download_into(
         return Err(DownloadError::NoUrl(file.destination.display().to_string()));
     }
 
+    // Was hier liegt, ist unvollständig: 0 Byte, falsche Größe oder ein
+    // abweichender SHA-1. Vor dem Laden entfernen, damit ein erneut
+    // abgebrochener Versuch nie eine kaputte JAR als vorhanden hinterlässt.
+    // Nur eine von einem laufenden Spiel gesperrte Datei überlebt; der
+    // atomare Austausch scheitert dann sichtbar statt still zu bleiben.
+    let mut replaced = false;
+    if tokio::fs::try_exists(&file.destination)
+        .await
+        .unwrap_or(false)
+    {
+        replaced = tokio::fs::remove_file(&file.destination).await.is_ok();
+    }
+
     let mut last_error = None;
     for url in &file.urls {
         for attempt in 1..=attempts {
-            match fetch_to_file(client, file, url).await {
-                Ok(bytes) => return Ok(Outcome::Downloaded { bytes }),
+            match fetch_to_file(client, file, temp, url).await {
+                Ok(bytes) => return Ok(Outcome::Downloaded { bytes, replaced }),
                 Err(error) => {
                     let retry = error.is_retryable() && attempt < attempts;
                     last_error = Some(error);
@@ -442,7 +475,12 @@ async fn download_into(
     Err(last_error.unwrap_or_else(|| DownloadError::NoUrl(file.urls.join(", "))))
 }
 
-async fn fetch_to_file(client: &reqwest::Client, file: &FileSpec, url: &str) -> Result<u64> {
+async fn fetch_to_file(
+    client: &reqwest::Client,
+    file: &FileSpec,
+    temp: &Path,
+    url: &str,
+) -> Result<u64> {
     let response = client
         .get(url)
         .send()
@@ -475,10 +513,9 @@ async fn fetch_to_file(client: &reqwest::Client, file: &FileSpec, url: &str) -> 
     if let Some(parent) = file.destination.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let temp = temp_path(&file.destination);
-    let result = write_stream(response, &temp, file, url).await;
+    let result = write_stream(response, temp, file, url).await;
     if result.is_err() {
-        let _ = tokio::fs::remove_file(&temp).await;
+        let _ = tokio::fs::remove_file(temp).await;
         return result;
     }
 
@@ -489,7 +526,7 @@ async fn fetch_to_file(client: &reqwest::Client, file: &FileSpec, url: &str) -> 
     {
         let _ = tokio::fs::remove_file(&file.destination).await;
     }
-    tokio::fs::rename(&temp, &file.destination).await?;
+    tokio::fs::rename(temp, &file.destination).await?;
     result
 }
 
@@ -539,7 +576,8 @@ async fn write_stream(
 
 fn temp_path(destination: &Path) -> PathBuf {
     let mut name = destination.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.part", std::process::id()));
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}.{sequence}.tmp", std::process::id()));
     destination.with_file_name(name)
 }
 
@@ -629,6 +667,15 @@ mod tests {
             None
         );
         assert_eq!(parse_retry_after(None), None);
+    }
+
+    #[test]
+    fn every_download_gets_its_own_temp_file() {
+        let first = temp_path(Path::new("libraries/lwjgl-freetype.jar"));
+        let second = temp_path(Path::new("libraries/lwjgl-freetype.jar"));
+        assert_ne!(first, second, "gleiches Ziel, eigene Temp-Datei");
+        assert!(first.to_string_lossy().ends_with(".tmp"));
+        assert_eq!(first.parent(), Path::new("libraries").into());
     }
 
     #[test]

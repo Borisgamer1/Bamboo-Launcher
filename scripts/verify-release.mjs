@@ -3,8 +3,8 @@
 // latest.json, Download-URLs, Updater-Signaturen und SHA256SUMS.txt.
 //
 //   node scripts/verify-release.mjs            # Version aus tauri.conf.json
-//   node scripts/verify-release.mjs v0.2.9
-//   node scripts/verify-release.mjs v0.2.9 --skip-checksums
+//   node scripts/verify-release.mjs v0.2.10
+//   node scripts/verify-release.mjs v0.2.10 --skip-checksums
 //
 // Exit-Code 1 bei jedem Fund. Ohne --skip-checksums werden alle Pakete
 // heruntergeladen und nachgerechnet (rund 450 MB).

@@ -3,8 +3,8 @@
 use bamboo_launcher::config::{MemorySettings, Resolution};
 use bamboo_launcher::java::JavaRuntime;
 use bamboo_launcher::launcher::{
-    apply_options_once, build_launch_plan, mark_options_applied, spawn_process, Account,
-    LaunchEvent, LaunchOptions,
+    apply_options_once, build_launch_plan, mark_options_applied, refresh_natives, spawn_process,
+    Account, LaunchEvent, LaunchOptions,
 };
 use bamboo_launcher::version;
 use serde_json::json;
@@ -315,6 +315,41 @@ fn second_launch_survives_natives_locked_by_the_running_game() {
         second.err()
     );
     assert!(dll.is_file(), "die benutzte DLL darf nicht verschwinden");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn refresh_natives_replaces_a_corrupt_extraction() {
+    let root = temp_root();
+    write_version(&root, "1.20.1", &vanilla_json());
+    write_native_jar(&root);
+
+    build_launch_plan(
+        &root,
+        "1.20.1",
+        &root.join("instances").join("Test"),
+        &options(java_stub()),
+    )
+    .expect("Startbefehl muss gebaut werden");
+
+    // Eine halbe bzw. veraltete Entpackung: falscher Inhalt plus eine Datei,
+    // die im Archiv gar nicht vorkommt.
+    let natives = root.join("versions/1.20.1/1.20.1-natives");
+    let dll = natives.join("foo.dll");
+    std::fs::write(&dll, b"kaputt").unwrap();
+    let stale = natives.join("alt.dll");
+    std::fs::write(&stale, b"alt").unwrap();
+
+    let resolved = version::resolve_version(&root, "1.20.1").expect("Version");
+    let extracted = refresh_natives(&resolved, &natives).expect("Natives neu entpacken");
+
+    assert!(extracted >= 1);
+    assert_eq!(std::fs::read(&dll).unwrap(), b"fake-dll");
+    assert!(
+        !stale.exists(),
+        "alte Native-Dateien müssen beim Reparieren verschwinden"
+    );
 
     std::fs::remove_dir_all(root).ok();
 }

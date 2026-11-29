@@ -7,6 +7,46 @@ version, so every release needs a block here in **both** languages.
 Group headings are fixed: `Neu` / `Besser` / `Behoben` / `Entfernt` for German,
 `New` / `Better` / `Fixed` / `Removed` for English.
 
+## 0.2.10 - 2026-11-29
+
+### Neu
+
+- **Fehlende Minecraft-Versionen installieren sich selbst:** Vor dem Start prüft der Launcher, ob die Basisversion samt `<version>.json`, `<version>.jar`, Libraries und Natives vollständig ist. Fehlt etwas, lädt er es automatisch von Mojang nach – im normalen Startbalken sichtbar. Das gilt auch, wenn dabei erst ein Fabric-, Quilt-, Forge- oder NeoForge-Profil aufgelöst oder installiert wird.
+- **Server-Adressen mit SRV-Record:** Der Server-Ping liest jetzt den `_minecraft._tcp`-Eintrag, so wie es Minecraft selbst tut. Große Netzwerke wie Hypixel oder 2b2t haben keinen A-Record auf Port 25565 und sahen bisher offline aus. Die Abfrage läuft über DNS-over-HTTPS; schlägt sie fehl, wird direkt verbunden.
+- **Fortschritt beim Reparieren:** Der Reparatur-Balken zeigt jede geprüfte und nachgeladene Datei (Versions-JSON, JARs, Assets, Java), statt bis zum Ende bei 2 % zu stehen.
+
+### Besser
+
+- **Reparieren prüft die ganze Installation:** Versions-JSON, Client-JAR, jede Library von Basis und Modloader gegen Größe und SHA-1, alle Asset-Objekte über ihren Hash und die Java-Runtime. Die Natives werden frisch aus den geprüften Archiven entpackt.
+- **Fit für langsame oder abbrechende Verbindungen:** Jeder Download schreibt zuerst in eine eigene `.tmp`-Datei, prüft Größe und SHA-1 und ersetzt die Zieldatei erst dann. Auch zwei gleichzeitig startende Instanzen derselben Version können sich nicht mehr gegenseitig eine halbe JAR unterschieben.
+- **Prüfsummen auch ohne Manifest-Angabe:** Nennen Fabric- oder Quilt-Profile für eine Library keinen SHA-1, holt der Launcher ihn aus dem Maven-Sidecar und prüft damit den Download.
+
+### Behoben
+
+- **„Die Basisversion ist nicht installiert“ ist weg:** Statt den Start abzubrechen, installiert der Launcher die Version nach – oder erzeugt ein fehlendes bzw. unlesbares Loader-Profil aus der Profil-ID neu. `bamboo-launcher repair <loader-id>` kann das ebenfalls.
+- **Beschädigte JARs werden ersetzt:** Fehlende, 0-Byte-, zu große oder im SHA-1 abweichende Dateien (etwa `lwjgl-freetype`) werden gelöscht und sauber neu geladen; ein halb geschriebenes Versions-JSON wird neu aufgebaut.
+- **Reparieren bei laufendem Spiel:** Die Reparatur bricht jetzt mit einer klaren Meldung ab, statt an gesperrten DLLs und JARs hängenzubleiben.
+- **Start bricht nicht mehr an einer kaputten Client-JAR ab:** Client-JAR und Natives werden vor jedem Start über ihren SHA-1 geprüft; fehlt der Asset-Index, wird er nachgeladen.
+
+### New
+
+- **Missing Minecraft versions install themselves:** before a launch, the launcher checks that the base version is complete (`<version>.json`, `<version>.jar`, libraries and natives). If anything is missing, it downloads it from Mojang automatically, with progress in the normal launch bar. The same applies when a Fabric, Quilt, Forge or NeoForge profile has to be resolved or installed first.
+- **Server addresses with SRV records:** the server ping now reads the `_minecraft._tcp` record, just like Minecraft itself. Large networks such as Hypixel or 2b2t have no A record on port 25565 and used to look offline. The lookup uses DNS-over-HTTPS; if it fails, the launcher connects directly.
+- **Repair progress:** the repair bar now shows every file it checks and re-downloads (version JSON, JARs, assets, Java) instead of sitting at 2 % until the end.
+
+### Better
+
+- **Repair checks the whole installation:** version JSON, client JAR, every library of the base and the mod loader against size and SHA-1, all asset objects by hash, and the Java runtime. Natives are extracted fresh from the verified archives.
+- **Ready for slow or interrupted connections:** every download writes to its own `.tmp` file first, verifies size and SHA-1, and only then replaces the destination. Two instances of the same version starting at once can no longer hand each other a half-written JAR.
+- **Checksums even without a manifest entry:** when Fabric or Quilt profiles list no SHA-1 for a library, the launcher fetches it from the Maven sidecar and verifies the download.
+
+### Fixed
+
+- **“The base version is not installed” is gone:** instead of stopping the launch, the launcher installs the version – or rebuilds a missing or unreadable loader profile from its profile ID. `bamboo-launcher repair <loader-id>` can do the same.
+- **Damaged JARs are replaced:** missing, zero-byte, wrong-size or hash-mismatched files (such as `lwjgl-freetype`) are deleted and downloaded again; a half-written version JSON is rebuilt.
+- **Repairing while the game runs:** repair now stops with a clear message instead of getting stuck on locked DLLs and JARs.
+- **Launches no longer fail on a broken client JAR:** client JAR and natives are verified against their SHA-1 before every start; a missing asset index is downloaded again.
+
 ## 0.2.9 - 2026-11-22
 
 ### Neu

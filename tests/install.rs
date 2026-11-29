@@ -4,7 +4,10 @@
 
 use bamboo_launcher::config::MemorySettings;
 use bamboo_launcher::download::{sha1_hex, DownloadError};
-use bamboo_launcher::install::{runtime_platform_key, InstallError, InstallOptions, Installer};
+use bamboo_launcher::install::{
+    runtime_platform_key, version_is_complete, version_is_verified, InstallError, InstallOptions,
+    Installer,
+};
 use bamboo_launcher::java::{self, JavaRuntime};
 use bamboo_launcher::launcher::{build_launch_plan, Account, LaunchOptions};
 use bamboo_launcher::version::{self, PlatformInfo};
@@ -529,6 +532,85 @@ async fn second_run_skips_everything() {
 }
 
 #[tokio::test]
+async fn completeness_check_detects_missing_and_empty_files() {
+    let (mock, fixture) = start_fixture(false, 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let game_root = dir.path().join("minecraft");
+    assert!(!version_is_complete(&game_root, VERSION_ID));
+
+    installer(&dir.path().join("cache"), &mock)
+        .install_version(&game_root, VERSION_ID, &InstallOptions::default(), |_| {})
+        .await
+        .unwrap();
+    assert!(version_is_complete(&game_root, VERSION_ID));
+
+    // Eine 0-Byte-Datei gilt als fehlend – genau das soll der Start nicht
+    // übersehen, sonst bricht Minecraft erst im Classpath ab.
+    let library_path = game_root.join("libraries").join(LIBRARY_REL);
+    std::fs::write(&library_path, b"").unwrap();
+    assert!(
+        !version_is_complete(&game_root, VERSION_ID),
+        "0-Byte-Library muss als fehlend gelten"
+    );
+
+    std::fs::write(&library_path, &fixture.library).unwrap();
+    assert!(version_is_complete(&game_root, VERSION_ID));
+    let client_jar = game_root
+        .join("versions")
+        .join(VERSION_ID)
+        .join(format!("{VERSION_ID}.jar"));
+    std::fs::remove_file(&client_jar).unwrap();
+    assert!(
+        !version_is_complete(&game_root, VERSION_ID),
+        "fehlendes Client-JAR muss als unvollständig gelten"
+    );
+}
+
+#[tokio::test]
+async fn verification_detects_corrupt_files_and_a_missing_asset_index() {
+    let (mock, fixture) = start_fixture(false, 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let game_root = dir.path().join("minecraft");
+    let cache = dir.path().join("cache");
+    let installer = installer(&cache, &mock);
+
+    installer
+        .install_version(&game_root, VERSION_ID, &InstallOptions::default(), |_| {})
+        .await
+        .unwrap();
+    assert!(version_is_verified(&game_root, VERSION_ID).await);
+
+    // Gleiche Länge, anderer Inhalt: Die Vollständigkeitsprüfung sieht nichts,
+    // die Verifikation über den SHA-1 schon.
+    let client_jar = game_root
+        .join("versions")
+        .join(VERSION_ID)
+        .join(format!("{VERSION_ID}.jar"));
+    let mut corrupt = fixture.client_jar.clone();
+    corrupt[0] ^= 0xFF;
+    std::fs::write(&client_jar, &corrupt).unwrap();
+    assert!(version_is_complete(&game_root, VERSION_ID));
+    assert!(!version_is_verified(&game_root, VERSION_ID).await);
+
+    installer
+        .repair_version(&game_root, VERSION_ID, |_| {})
+        .await
+        .expect("Reparatur");
+    assert_eq!(read(&client_jar), fixture.client_jar);
+    assert!(version_is_verified(&game_root, VERSION_ID).await);
+
+    // Ohne Asset-Index fehlt dem Start die Sprach-/Soundzuordnung; die
+    // Reparatur lädt ihn wieder.
+    std::fs::remove_file(game_root.join("assets/indexes/test.json")).unwrap();
+    assert!(!version_is_verified(&game_root, VERSION_ID).await);
+    installer
+        .repair_version(&game_root, VERSION_ID, |_| {})
+        .await
+        .expect("Reparatur lädt den Asset-Index nach");
+    assert!(version_is_verified(&game_root, VERSION_ID).await);
+}
+
+#[tokio::test]
 async fn damaged_file_is_replaced() {
     let (mock, fixture) = start_fixture(false, 0).await;
     let dir = tempfile::tempdir().unwrap();
@@ -548,6 +630,10 @@ async fn damaged_file_is_replaced() {
         .unwrap();
 
     assert_eq!(report.files.downloaded, 1, "nur die beschädigte Datei");
+    assert_eq!(
+        report.files.repaired, 1,
+        "die beschädigte Datei wird erkannt und ersetzt"
+    );
     assert_eq!(read(&library_path), fixture.library);
 }
 
@@ -608,6 +694,40 @@ async fn repair_restores_missing_library_asset_and_java() {
 }
 
 #[tokio::test]
+async fn repair_replaces_an_unreadable_version_json() {
+    let (mock, _) = start_fixture(false, 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let game_root = dir.path().join("minecraft");
+    let installer = installer(&dir.path().join("cache"), &mock);
+
+    installer
+        .install_version(&game_root, VERSION_ID, &InstallOptions::default(), |_| {})
+        .await
+        .unwrap();
+
+    // Eine halb geschriebene Datei ist vorhanden, aber unlesbar. Ohne
+    // Neu-Laden würde jede Reparatur an ihr scheitern.
+    let json_path = game_root
+        .join("versions")
+        .join(VERSION_ID)
+        .join(format!("{VERSION_ID}.json"));
+    std::fs::write(&json_path, b"{kaputt").unwrap();
+
+    let report = installer
+        .repair_version(&game_root, VERSION_ID, |_| {})
+        .await
+        .expect("Reparatur");
+
+    assert!(!report.reinstalled_base, "die Datei war vorhanden");
+    let restored = std::fs::read_to_string(&json_path).unwrap();
+    assert!(
+        restored.contains("mainClass"),
+        "das Versions-JSON muss neu geladen sein: {restored}"
+    );
+    assert_eq!(mock.hits(&format!("/versions/{VERSION_ID}.json")), 2);
+}
+
+#[tokio::test]
 async fn repair_uses_system_java_without_downloading_a_runtime() {
     // Ohne Java auf dem Rechner gibt es nichts zu überspringen.
     let Some(_) = java::find_java(None, 17).await.ok() else {
@@ -647,22 +767,32 @@ async fn repair_uses_system_java_without_downloading_a_runtime() {
 }
 
 #[tokio::test]
-async fn repair_requires_an_existing_installation() {
-    let (mock, _) = start_fixture(false, 0).await;
+async fn repair_installs_a_missing_version_from_mojang() {
+    let (mock, fixture) = start_fixture(false, 0).await;
     let dir = tempfile::tempdir().unwrap();
     let game_root = dir.path().join("minecraft");
 
-    let error = installer(&dir.path().join("cache"), &mock)
+    // Ohne Installation ist eine Reparatur jetzt eine vollständige Installation:
+    // Versions-JSON, Client-JAR, Libraries, Assets und Java.
+    let report = installer(&dir.path().join("cache"), &mock)
         .repair_version(&game_root, VERSION_ID, |_| {})
         .await
-        .expect_err("ohne Installation darf nicht repariert werden");
+        .expect("eine fehlende Version wird installiert");
 
-    assert!(
-        matches!(error, InstallError::VersionNotInstalled(ref id) if id == VERSION_ID),
-        "unerwarteter Fehler: {error}"
+    assert!(report.reinstalled_base);
+    assert_eq!(
+        report.install.files.downloaded, 3,
+        "Client-JAR, Library und Log-Konfiguration"
     );
-    assert_eq!(mock.hits("/version_manifest_v2.json"), 0);
-    assert!(!game_root.exists());
+    assert!(mock.hits("/version_manifest_v2.json") >= 1);
+    assert_eq!(
+        read(&game_root.join("versions").join(VERSION_ID).join(format!("{VERSION_ID}.jar"))),
+        fixture.client_jar
+    );
+    assert_eq!(
+        read(&game_root.join("libraries").join(LIBRARY_REL)),
+        fixture.library
+    );
 }
 
 #[tokio::test]
@@ -687,7 +817,9 @@ async fn checksum_mismatch_fails_without_leaving_files() {
     let mut leftovers: Vec<String> = Vec::new();
     collect_files(&game_root.join("libraries"), &mut leftovers);
     assert!(
-        !leftovers.iter().any(|name| name.ends_with(".part")),
+        !leftovers
+            .iter()
+            .any(|name| name.ends_with(".tmp") || name.ends_with(".part")),
         "temporäre Dateien blieben liegen: {leftovers:?}"
     );
     assert!(!game_root.join("libraries").join(LIBRARY_REL).exists());
@@ -725,6 +857,7 @@ async fn assets_and_java_can_be_skipped() {
                 assets: false,
                 java: false,
                 refresh_manifest: false,
+                verify_sidecars: false,
             },
             |_| {},
         )
