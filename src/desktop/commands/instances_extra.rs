@@ -305,7 +305,7 @@ pub fn create_desktop_shortcut(data: Value) -> Value {
     }
     #[cfg(not(windows))]
     {
-        json!({"success": false, "code": "unsupported", "error": "Nur unter Windows verfügbar."})
+        json!({"success": false, "code": "shortcut-win-only", "error": "Nur unter Windows verfügbar."})
     }
 }
 

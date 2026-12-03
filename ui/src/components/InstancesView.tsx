@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { Dialog } from "./Dialog";
 import { dialogButton, useLastDefined } from "./dialogSupport";
 import {
@@ -223,16 +223,25 @@ const [newInstanceModloaderVersion, setNewInstanceModloaderVersion] = useState("
 
   const [versionMap, setVersionMap] = useState<VersionMap | null>(null);
   const [loadingVersions, setLoadingVersions] = useState(true);
+  const [versionsError, setVersionsError] = useState<string | null>(null);
 
-  useEffect(() => {
+  const loadVersions = useCallback(() => {
+    setLoadingVersions(true);
+    setVersionsError(null);
     fetchVersionMap().then(vm => {
       setVersionMap(vm);
       setLoadingVersions(false);
-      if (vm.minecraftVersions.length > 0) {
-        setNewInstanceVersion(vm.minecraftVersions[0]);
-      }
-    }).catch(() => setLoadingVersions(false));
+      // Keep a version the user already picked; only fill an empty field.
+      setNewInstanceVersion(prev => prev || vm.minecraftVersions[0] || "");
+    }).catch((error: unknown) => {
+      // A failed reload must not leave the old list looking current.
+      setVersionMap(null);
+      setVersionsError(error instanceof Error ? error.message : String(error));
+      setLoadingVersions(false);
+    });
   }, []);
+
+  useEffect(loadVersions, [loadVersions]);
 
   const minecraftVersions = versionMap?.minecraftVersions || [];
 
@@ -892,6 +901,8 @@ const [newInstanceModloaderVersion, setNewInstanceModloaderVersion] = useState("
         setNewInstanceImage={setNewInstanceImage}
         loadingVersions={loadingVersions}
         minecraftVersions={minecraftVersions}
+        versionsError={versionsError}
+        onReloadVersions={loadVersions}
         effectiveModloaderVersion={effectiveModloaderVersion}
         getModloaderVersions={getModloaderVersions}
         onClose={() => setCreateModalOpen(false)}

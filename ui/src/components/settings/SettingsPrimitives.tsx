@@ -407,7 +407,7 @@ export function Button({
       onClick={onClick}
       disabled={disabled}
       className={cx(
-        'inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors duration-[var(--t-quick)] ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer',
+        'inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors duration-[var(--t-quick)] ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer',
         size === 'sm' ? 'h-7 px-2.5 text-micro' : 'h-8 px-3 text-mini',
         variant === 'primary' && 'bg-accent text-accent-contrast hover:bg-accent-hover active:bg-accent-press',
         variant === 'secondary' && 'border border-hairline bg-transparent text-ink hover:border-rim hover:bg-hover',

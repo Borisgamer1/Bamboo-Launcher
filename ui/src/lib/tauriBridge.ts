@@ -268,6 +268,10 @@ const bridge = {
     neoforgeVersions: () => call('neoforge_versions'),
   },
 
+  versions: {
+    manifest: () => call('versions_manifest'),
+  },
+
   servers: {
     ping: (serverIp: string) => call('ping_server', { serverIp }),
     syncDat: (data: unknown) => call('sync_servers_dat', { data }),

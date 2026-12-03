@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
 
 // ---------------------------------------------------------------------------
 // Konstanten und Konfiguration
@@ -263,136 +263,161 @@ fn query_params(target: &str) -> HashMap<String, String> {
 pub struct LoopbackLogin {
     pub redirect_uri: String,
     pub port: u16,
-    code: oneshot::Receiver<Result<String>>,
-    server: tokio::task::JoinHandle<()>,
+    code: mpsc::Receiver<Result<String>>,
+    servers: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl LoopbackLogin {
-    /// Beendet den Listener, ohne auf einen Callback zu warten.
+    /// Beendet die Listener, ohne auf einen Callback zu warten.
     pub fn abort(self) {
-        self.server.abort();
+        for server in self.servers {
+            server.abort();
+        }
     }
 
-    /// Wartet auf den Callback und beendet danach den Listener.
+    /// Wartet auf den Callback und beendet danach die Listener.
     pub async fn wait(self, timeout: Duration) -> Result<String> {
         self.wait_or_cancel(timeout, &tokio::sync::Notify::new())
             .await
     }
 
-    /// Wie [`wait`](Self::wait), aber ein Signal des Launchers beendet den
+    /// Wie [`wait`](Self::wait), aber ein Signal des Launchers beendet die
     /// Listener sofort. Ohne das bliebe „Abbrechen“ wirkungslos und Port 3377
     /// bis zum Timeout belegt.
     pub async fn wait_or_cancel(
-        self,
+        mut self,
         timeout: Duration,
         cancel: &tokio::sync::Notify,
     ) -> Result<String> {
-        let Self { code, server, .. } = self;
         let received = {
-            let waiting = tokio::time::timeout(timeout, code);
+            let waiting = tokio::time::timeout(timeout, self.code.recv());
             tokio::pin!(waiting);
             tokio::select! {
                 result = &mut waiting => result,
                 _ = cancel.notified() => {
-                    server.abort();
+                    for server in &self.servers {
+                        server.abort();
+                    }
                     return Err(AuthError::Cancelled);
                 }
             }
         };
-        server.abort();
+        for server in self.servers {
+            server.abort();
+        }
         match received {
             Err(_) => Err(AuthError::Timeout),
-            Ok(Err(_)) => Err(AuthError::Cancelled),
-            Ok(Ok(result)) => result,
+            Ok(None) => Err(AuthError::Cancelled),
+            Ok(Some(result)) => result,
         }
     }
 }
 
-/// Startet den lokalen HTTP-Listener für den OAuth-Callback.
-pub async fn start_loopback_login(port: u16, state: &str) -> Result<LoopbackLogin> {
-    let listener = match TcpListener::bind(("127.0.0.1", port)).await {
+/// Bindet den Callback-Port auf IPv4 und zusätzlich auf IPv6.
+///
+/// Browser lösen `localhost` bevorzugt zu `::1` auf. Lag der Listener nur auf
+/// 127.0.0.1, lief der Callback dort ins Leere und die Anmeldung brauchte
+/// mehrere Versuche. Ein fehlendes IPv6 ist kein Fehler: dann bleibt es beim
+/// IPv4-Listener, den jeder Browser im zweiten Versuch nimmt.
+async fn bind_loopback(port: u16) -> Result<(Vec<TcpListener>, u16)> {
+    let ipv4 = match TcpListener::bind(("127.0.0.1", port)).await {
         Ok(listener) => listener,
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
             return Err(AuthError::PortBusy(port));
         }
         Err(error) => return Err(AuthError::Listener(error.to_string())),
     };
-
-    let actual_port = listener
+    let actual_port = ipv4
         .local_addr()
         .map_err(|error| AuthError::Listener(error.to_string()))?
         .port();
+    let mut listeners = vec![ipv4];
+    if let Ok(ipv6) = TcpListener::bind(("::1", actual_port)).await {
+        listeners.push(ipv6);
+    }
+    Ok((listeners, actual_port))
+}
+
+/// Startet den lokalen HTTP-Listener für den OAuth-Callback.
+pub async fn start_loopback_login(port: u16, state: &str) -> Result<LoopbackLogin> {
+    let (listeners, actual_port) = bind_loopback(port).await?;
     let redirect_uri = format!("http://localhost:{actual_port}");
 
-    let (sender, receiver) = oneshot::channel();
+    let (sender, receiver) = mpsc::channel(1);
     let expected_state = state.to_string();
-    let server = tokio::spawn(async move {
-        let mut sender = Some(sender);
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let Some(head) = read_http_head(&mut stream).await else {
-                continue;
-            };
-            let Some((method, target)) = parse_request_line(&head) else {
-                let _ = respond(
-                    &mut stream,
-                    400,
-                    &page(
-                        "Ungültige Anfrage",
-                        "Die Anfrage konnte nicht gelesen werden.",
-                        false,
-                    ),
-                )
-                .await;
-                continue;
-            };
+    let mut servers = Vec::with_capacity(listeners.len());
+    for listener in listeners {
+        let sender = sender.clone();
+        let expected_state = expected_state.clone();
+        servers.push(tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some(head) = read_http_head(&mut stream).await else {
+                    continue;
+                };
+                let Some((method, target)) = parse_request_line(&head) else {
+                    let _ = respond(
+                        &mut stream,
+                        400,
+                        &page(
+                            "Ungültige Anfrage",
+                            "Die Anfrage konnte nicht gelesen werden.",
+                            false,
+                        ),
+                    )
+                    .await;
+                    continue;
+                };
 
-            let path = target.split('?').next().unwrap_or("/");
-            if method != "GET" {
-                let _ = respond(
-                    &mut stream,
-                    405,
-                    &page(
-                        "Nicht unterstützt",
-                        "Diese Adresse nimmt nur Browser-Aufrufe an.",
-                        false,
-                    ),
-                )
-                .await;
-                continue;
-            }
-            if path != "/" && path != "/callback" {
-                let _ = respond(
-                    &mut stream,
-                    404,
-                    &page(
-                        "Nicht gefunden",
-                        "Diese Adresse gehört nicht zur Anmeldung.",
-                        false,
-                    ),
-                )
-                .await;
-                continue;
-            }
-
-            let params = query_params(&target);
-            let outcome = serve_callback(&params, &expected_state, actual_port, &mut stream).await;
-            if let Some(result) = outcome {
-                if let Some(sender) = sender.take() {
-                    let _ = sender.send(result);
+                let path = target.split('?').next().unwrap_or("/");
+                if method != "GET" {
+                    let _ = respond(
+                        &mut stream,
+                        405,
+                        &page(
+                            "Nicht unterstützt",
+                            "Diese Adresse nimmt nur Browser-Aufrufe an.",
+                            false,
+                        ),
+                    )
+                    .await;
+                    continue;
                 }
-                break;
+                if path != "/" && path != "/callback" {
+                    let _ = respond(
+                        &mut stream,
+                        404,
+                        &page(
+                            "Nicht gefunden",
+                            "Diese Adresse gehört nicht zur Anmeldung.",
+                            false,
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
+
+                let params = query_params(&target);
+                let outcome =
+                    serve_callback(&params, &expected_state, actual_port, &mut stream).await;
+                if let Some(result) = outcome {
+                    let _ = sender.send(result).await;
+                    break;
+                }
             }
-        }
-    });
+        }));
+    }
+    // Ohne diesen Drop bliebe der Kanal offen, solange irgendein Listener
+    // lebt, und `wait` könnte nie "abgebrochen" melden.
+    drop(sender);
 
     Ok(LoopbackLogin {
         redirect_uri,
         port: actual_port,
         code: receiver,
-        server,
+        servers,
     })
 }
 

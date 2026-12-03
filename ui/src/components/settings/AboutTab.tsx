@@ -1,12 +1,17 @@
-import { ExternalLink } from 'lucide-react'
+import { ExternalLink, Loader2 } from 'lucide-react'
 import { LAUNCHER_VERSION } from '../../lib/version'
 import { Button, SettingsCard, SettingsRow, type Lang } from './SettingsPrimitives'
 import { t } from './settingsUtils'
 
+// The WebView version decides what the launcher may use (Tailwind needs
+// Safari 16.4+, older versions drop whole media queries). It belongs in a bug
+// report, so it is on screen.
 function platformName(): string {
   const agent = navigator.userAgent
-  if (agent.includes('Windows')) return 'Windows'
-  if (agent.includes('Mac')) return 'macOS'
+  const safari = /Version\/([\d.]+).*Safari/.exec(agent)
+  const edge = /Edg\/([\d.]+)/.exec(agent)
+  if (agent.includes('Mac')) return safari ? `macOS · Safari ${safari[1]}` : 'macOS'
+  if (agent.includes('Windows')) return edge ? `Windows · WebView2 ${edge[1]}` : 'Windows'
   if (agent.includes('Linux')) return 'Linux'
   return 'Desktop'
 }
@@ -80,18 +85,22 @@ export function AboutTab({
           title={t(L, 'Launcher-Updates', 'Launcher updates')}
           description={updateSummary}
           control={
-            updateDisabled ? null : updateReady ? (
+            updateReady ? (
               <Button variant="primary" size="sm" onClick={() => void onInstallUpdate?.()}>
                 {t(L, 'Neu starten', 'Restart now')}
               </Button>
             ) : (
+              // The button stays put while it works. Hiding it (or fading it to
+              // 40 %) made an update that was still running look like a
+              // button that vanished under the cursor.
               <Button
                 variant="secondary"
                 size="sm"
+                icon={updateBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : undefined}
                 onClick={() => void onCheckForUpdates?.()}
-                disabled={!onCheckForUpdates || updateBusy}
+                disabled={updateDisabled || !onCheckForUpdates || updateBusy}
               >
-                {t(L, 'Prüfen', 'Check')}
+                {updateBusy ? t(L, 'Bitte warten …', 'Please wait …') : t(L, 'Prüfen', 'Check')}
               </Button>
             )
           }

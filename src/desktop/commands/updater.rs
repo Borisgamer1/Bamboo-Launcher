@@ -104,43 +104,62 @@ pub async fn updates_check(app: AppHandle) -> Value {
         &status("available", Some(&version), None, Some(&notes)),
     );
 
-    let progress_app = app.clone();
-    let progress_version = version.clone();
-    let mut downloaded: u64 = 0;
-    let mut reported: u64 = 0;
-    let bytes = update
-        .download(
-            move |chunk, total| {
-                downloaded += chunk as u64;
-                // At most a few hundred events for a 30 MB package: one per
-                // percent, not one per network chunk.
-                let percent = match total.filter(|total| *total > 0) {
-                    Some(total) => (downloaded.saturating_mul(100) / total).min(100),
-                    None => 0,
-                };
-                if percent != reported {
-                    reported = percent;
-                    publish(
-                        &progress_app,
-                        &status(
-                            "downloading",
-                            Some(&progress_version),
-                            Some(percent),
-                            None,
-                        ),
-                    );
-                }
-            },
-            || {},
-        )
-        .await;
+    // A 30–60 MB package over a flaky connection used to fail on the first
+    // hiccup and start over from zero on the next click. Two more attempts in
+    // the same check cover that.
+    let mut attempt = 0u32;
+    let bytes = loop {
+        attempt += 1;
+        let progress_app = app.clone();
+        let progress_version = version.clone();
+        let mut downloaded: u64 = 0;
+        let mut reported: u64 = 0;
+        let result = update
+            .download(
+                move |chunk, total| {
+                    downloaded += chunk as u64;
+                    // At most a few hundred events for a 30 MB package: one per
+                    // percent, not one per network chunk.
+                    let percent = match total.filter(|total| *total > 0) {
+                        Some(total) => (downloaded.saturating_mul(100) / total).min(100),
+                        None => 0,
+                    };
+                    if percent != reported {
+                        reported = percent;
+                        publish(
+                            &progress_app,
+                            &status(
+                                "downloading",
+                                Some(&progress_version),
+                                Some(percent),
+                                None,
+                            ),
+                        );
+                    }
+                },
+                || {},
+            )
+            .await;
 
-    let bytes = match bytes {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let reply = status("error", Some(&version), None, Some(&error.to_string()));
-            publish(&app, &reply);
-            return reply;
+        match result {
+            Ok(bytes) => break bytes,
+            Err(_) if attempt < 3 => {
+                publish(
+                    &app,
+                    &status(
+                        "downloading",
+                        Some(&version),
+                        None,
+                        Some("Verbindung unterbrochen, neuer Versuch …"),
+                    ),
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            }
+            Err(error) => {
+                let reply = status("error", Some(&version), None, Some(&error.to_string()));
+                publish(&app, &reply);
+                return reply;
+            }
         }
     };
 

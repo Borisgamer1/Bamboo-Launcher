@@ -255,6 +255,7 @@ fn main() {
             commands::servers::sync_servers_dat,
             commands::diagnostics::forge_versions,
             commands::diagnostics::neoforge_versions,
+            commands::versions::versions_manifest,
             commands::updater::updates_check,
             commands::updater::updates_install,
             commands::media::collect_screenshots,

@@ -486,7 +486,8 @@ impl Installer {
         Ok(())
     }
 
-    async fn version_manifest(&self, refresh: bool) -> Result<Vec<ManifestVersion>> {
+    /// Das Mojang-Manifest, aus dem Sechs-Stunden-Cache oder frisch geladen.
+    pub async fn version_manifest(&self, refresh: bool) -> Result<Vec<ManifestVersion>> {
         let cache = self.cache_dir.join("version_manifest_v2.json");
         let bytes = self
             .cached_json(
@@ -731,24 +732,27 @@ impl Installer {
         let root: Value = serde_json::from_slice(&bytes)?;
         let catalog = root.get("manifest").unwrap_or(&root);
 
-        let platform_key = runtime_platform_key(&self.platform);
-        let platform =
-            catalog
-                .get(&platform_key)
-                .ok_or_else(|| InstallError::JavaRuntimeNotFound {
-                    major: resolved.java_major,
-                    platform: platform_key.clone(),
-                })?;
-
-        let (component, entry) = pick_runtime_component(
-            platform,
-            resolved.java_major,
-            resolved.java_component.as_deref(),
-        )
-        .ok_or_else(|| InstallError::JavaRuntimeNotFound {
-            major: resolved.java_major,
-            platform: platform_key.clone(),
-        })?;
+        let platform_keys = runtime_platform_candidates(&self.platform);
+        let mut selected = None;
+        for platform_key in &platform_keys {
+            let Some(platform) = catalog.get(platform_key) else {
+                continue;
+            };
+            if let Some((component, entry)) = pick_runtime_component(
+                platform,
+                resolved.java_major,
+                resolved.java_component.as_deref(),
+            ) {
+                selected = Some((platform_key.clone(), component, entry));
+                break;
+            }
+        }
+        let Some((platform_key, component, entry)) = selected else {
+            return Err(InstallError::JavaRuntimeNotFound {
+                major: resolved.java_major,
+                platform: platform_keys.join(", "),
+            });
+        };
 
         let manifest_info = entry.get("manifest").ok_or_else(|| {
             InstallError::InvalidRuntimeManifest(format!("{platform_key}/{component}"))
@@ -774,6 +778,7 @@ impl Installer {
         let runtime_root = game_root.join("java").join(&component);
         let mut specs: BTreeMap<PathBuf, FileSpec> = BTreeMap::new();
         let mut directories: Vec<PathBuf> = Vec::new();
+        let mut executables: Vec<PathBuf> = Vec::new();
 
         for (relative, file) in files {
             match file.get("type").and_then(Value::as_str).unwrap_or("file") {
@@ -794,6 +799,13 @@ impl Installer {
                 .and_then(Value::as_str)
                 .ok_or_else(|| InstallError::InvalidRuntimeManifest(component.clone()))?;
             let destination = safe_join(&runtime_root, relative)?;
+            if file
+                .get("executable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                executables.push(destination.clone());
+            }
             let mut spec = FileSpec::new(destination.clone(), url);
             if let Some(sha1) = raw.get("sha1").and_then(Value::as_str) {
                 spec = spec.with_sha1(sha1);
@@ -819,11 +831,12 @@ impl Installer {
             })
             .await?;
 
-        let java_path = runtime_root.join("bin").join(java_binary_name());
+        mark_executable(&executables);
+        let java_path = crate::java::resolve_java_executable(&runtime_root);
         if !java_path.is_file() {
             return Err(InstallError::JavaExecutableMissing {
                 component,
-                path: java_path,
+                path: runtime_root.clone(),
             });
         }
 
@@ -988,11 +1001,17 @@ fn file_present(path: &Path, size: Option<u64>) -> bool {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct ManifestVersion {
-    id: String,
-    url: String,
+pub struct ManifestVersion {
+    pub id: String,
+    pub url: String,
     #[serde(default)]
-    sha1: Option<String>,
+    pub sha1: Option<String>,
+    /// Channel und Erscheinungsdatum liest nur die Versionsliste in der
+    /// Oberfläche; der Installer braucht sie nicht.
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default, rename = "releaseTime")]
+    pub release_time: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1049,7 +1068,7 @@ async fn find_installed_runtime(game_root: &Path, required: u32) -> Option<JavaI
         {
             continue;
         }
-        let binary = entry.path().join("bin").join(java_binary_name());
+        let binary = crate::java::resolve_java_executable(&entry.path());
         if !binary.is_file() {
             continue;
         }
@@ -1116,12 +1135,22 @@ fn is_sha1(value: &str) -> bool {
     value.len() == 40 && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn java_binary_name() -> &'static str {
-    if cfg!(windows) {
-        "java.exe"
-    } else {
-        "java"
+/// Mojang marks the runtime binaries executable, but a plain file write leaves
+/// them `0644`; macOS and Linux then refuse to start `bin/java` with EACCES.
+fn mark_executable(paths: &[PathBuf]) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in paths {
+            if let Ok(metadata) = std::fs::metadata(path) {
+                let mut permissions = metadata.permissions();
+                permissions.set_mode(0o755);
+                let _ = std::fs::set_permissions(path, permissions);
+            }
+        }
     }
+    #[cfg(not(unix))]
+    let _ = paths;
 }
 
 /// Plattformschlüssel aus Mojangs `all.json`.
@@ -1154,6 +1183,20 @@ pub fn runtime_platform_key(platform: &PlatformInfo) -> String {
         }
         other => other.to_string(),
     }
+}
+
+/// Platform keys to try for a Mojang runtime, best first.
+///
+/// Apple Silicon has no Java 8 or 16 package at all. Mojang's own launcher runs
+/// those versions with the x64 runtime under Rosetta 2, so the same fallback
+/// applies here instead of failing with "no runtime for this platform".
+fn runtime_platform_candidates(platform: &PlatformInfo) -> Vec<String> {
+    let primary = runtime_platform_key(platform);
+    let mut keys = vec![primary.clone()];
+    if primary == "mac-os-arm64" {
+        keys.push("mac-os".to_string());
+    }
+    keys
 }
 
 /// Bekannte Runtime-Namen für eine Java-Version, bester zuerst.
@@ -1302,6 +1345,17 @@ async fn create_virtual_assets(
 mod tests {
     use super::*;
 
+    /// Die Versionsliste in der Oberfläche filtert nach `type` und sortiert
+    /// nach `releaseTime`; beide Felder müssen die Umbenennung überstehen.
+    #[test]
+    fn manifest_entry_keeps_channel_and_release_time() {
+        let raw = r#"{"id":"1.21.4","url":"https://example/1.21.4.json","sha1":"abc","type":"release","releaseTime":"2024-12-03T10:12:34+00:00"}"#;
+        let entry: ManifestVersion = serde_json::from_str(raw).unwrap();
+        assert_eq!(entry.id, "1.21.4");
+        assert_eq!(entry.kind, "release");
+        assert_eq!(entry.release_time, "2024-12-03T10:12:34+00:00");
+    }
+
     #[test]
     fn safe_join_blocks_traversal_and_absolute_paths() {
         let root = Path::new("C:/game");
@@ -1363,6 +1417,44 @@ mod tests {
             "linux-i386"
         );
         assert_eq!(runtime_platform_key(&platform("linux", "x64")), "linux");
+    }
+
+    #[test]
+    fn apple_silicon_falls_back_to_the_x64_runtime() {
+        let platform = |arch: &str| PlatformInfo {
+            name: "osx".to_string(),
+            arch: arch.to_string(),
+            version: String::new(),
+        };
+        assert_eq!(
+            runtime_platform_candidates(&platform("arm64")),
+            vec!["mac-os-arm64", "mac-os"]
+        );
+        assert_eq!(
+            runtime_platform_candidates(&platform("x64")),
+            vec!["mac-os"]
+        );
+    }
+
+    #[test]
+    fn legacy_java_8_version_name_is_recognized() {
+        let entry = serde_json::json!({ "version": { "name": "8u74-cacert462b08" } });
+        assert_eq!(runtime_major(&entry), Some(8));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn downloaded_runtime_binaries_become_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("java");
+        std::fs::write(&file, b"java").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        mark_executable(&[file.clone()]);
+
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "die Runtime muss ausführbar sein");
     }
 
     #[test]

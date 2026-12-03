@@ -13,6 +13,7 @@ pub mod profiles_io;
 pub mod servers;
 pub mod skins;
 pub mod updater;
+pub mod versions;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;

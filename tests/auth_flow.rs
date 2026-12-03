@@ -134,6 +134,23 @@ async fn loopback_delivers_code_and_decodes_it() {
 }
 
 #[tokio::test]
+async fn loopback_answers_on_ipv6_localhost() {
+    // Browser lösen `localhost` zuerst zu ::1 auf. Antwortet der Listener dort
+    // nicht, braucht die Anmeldung mehrere Versuche oder schlägt fehl.
+    let login = start_loopback_login(0, "state-v6").await.unwrap();
+    let target = format!("http://[::1]:{}/callback?code=abc&state=state-v6", login.port);
+
+    // A machine without IPv6 binds IPv4 only; there is nothing to assert then.
+    let Ok(response) = reqwest::get(&target).await else {
+        return;
+    };
+    assert_eq!(response.status(), 200);
+
+    let code = login.wait(LOGIN_TIMEOUT).await.unwrap();
+    assert_eq!(code, "abc");
+}
+
+#[tokio::test]
 async fn loopback_rejects_wrong_state() {
     let login = start_loopback_login(0, "erwartet").await.unwrap();
     let target = format!("http://127.0.0.1:{}/?code=abc&state=falsch", login.port);

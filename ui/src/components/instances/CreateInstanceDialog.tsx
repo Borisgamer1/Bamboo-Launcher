@@ -21,6 +21,8 @@ export interface CreateInstanceDialogProps {
   setNewInstanceImage: (value: string) => void;
   loadingVersions: boolean;
   minecraftVersions: string[];
+  versionsError?: string | null;
+  onReloadVersions?: () => void;
   effectiveModloaderVersion: string;
   getModloaderVersions: (mcVer: string, loader: Instance["modloader"]) => string[];
   onClose: () => void;
@@ -42,6 +44,8 @@ export const CreateInstanceDialog: React.FC<CreateInstanceDialogProps> = ({
   setNewInstanceImage,
   loadingVersions,
   minecraftVersions,
+  versionsError,
+  onReloadVersions,
   effectiveModloaderVersion,
   getModloaderVersions,
   onClose,
@@ -118,7 +122,26 @@ export const CreateInstanceDialog: React.FC<CreateInstanceDialogProps> = ({
                   </div>
                 ) : minecraftVersions.length === 0 ? (
                   <div className="py-12 text-center flex flex-col items-center gap-3">
-                    <p className="text-small text-ink-secondary font-medium">{t.noVersions}</p>
+                    <p className="text-small text-ink-secondary font-medium">
+                      {versionsError
+                        ? (lang === "de" ? "Minecraft-Versionen konnten nicht geladen werden." : "Could not load Minecraft versions.")
+                        : t.noVersions}
+                    </p>
+                    {versionsError && (
+                      <p className="m-0 max-w-[46ch] break-words text-micro text-ink-tertiary">
+                        {versionsError}
+                      </p>
+                    )}
+                    {onReloadVersions && (
+                      <button
+                        type="button"
+                        onClick={onReloadVersions}
+                        className={`${dialogButton.secondary} inline-flex items-center gap-2`}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        {lang === "de" ? "Erneut laden" : "Try again"}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <>

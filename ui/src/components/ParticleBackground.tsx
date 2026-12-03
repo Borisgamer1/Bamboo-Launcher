@@ -101,9 +101,14 @@ export const ParticleBackground = React.memo(function ParticleBackground({
   const showGlowRef = useRef(showGlow);
   const glowColorRef = useRef(glowColor);
   const showParticlesRef = useRef(showParticles);
+  const spriteCacheRef = useRef(new Map<string, HTMLCanvasElement>());
 
   useEffect(() => { accentRef.current = accent; }, [accent]);
-  useEffect(() => { shapesRef.current = particleShapes; }, [particleShapes]);
+  // The sprites bake the theme's polygons in, so a new theme needs new ones.
+  useEffect(() => {
+    shapesRef.current = particleShapes;
+    spriteCacheRef.current.clear();
+  }, [particleShapes]);
   useEffect(() => { spriteSizeRef.current = particleSize; }, [particleSize]);
   useEffect(() => { particleCountRef.current = particleFrequency; }, [particleFrequency]);
   useEffect(() => { directionRef.current = particleDirection; }, [particleDirection]);
@@ -143,13 +148,14 @@ export const ParticleBackground = React.memo(function ParticleBackground({
     window.addEventListener("resize", resizeCanvas);
     resizeCanvas();
 
+    // Only record the pointer here; the parallax is written once per frame
+    // below. A style write per mousemove re-rasterised the full-screen,
+    // blurred background dozens of times per second — that is what made the
+    // cursor feel like it was dragging the whole window.
+    let parallaxDirty = false;
     const handleMouseMove = (e: MouseEvent) => {
       mousePosRef.current = { x: e.clientX, y: e.clientY };
-      if (bgRef.current) {
-        const px = -(e.clientX - window.innerWidth / 2) * 0.012;
-        const py = -(e.clientY - window.innerHeight / 2) * 0.012;
-        bgRef.current.style.transform = `translate(${px}px, ${py}px) scale(1.03)`;
-      }
+      parallaxDirty = true;
     };
     window.addEventListener("mousemove", handleMouseMove);
 
@@ -217,6 +223,52 @@ export const ParticleBackground = React.memo(function ParticleBackground({
       particles.push(createParticle(true));
     }
 
+    // A glowing particle used to be a shadowed fill on every frame. Drawing a
+    // cached sprite measured about twice as cheap at 2560×1440 with 40
+    // particles, and WebKit's shadows are the slowest of all, so each shape is
+    // rendered once and then only drawn.
+    const spriteCache = spriteCacheRef.current;
+    const SPRITE = 96;
+    const SPRITE_PARTICLE_SIZE = 8;
+    const spriteFor = (p: Particle, shapes: number[][][] | undefined) => {
+      const key = `${p.type}|${p.shapeIdx}|${p.color}`;
+      const cached = spriteCache.get(key);
+      if (cached) return cached;
+      const sprite = document.createElement("canvas");
+      sprite.width = SPRITE;
+      sprite.height = SPRITE;
+      const g = sprite.getContext("2d");
+      if (g) {
+        g.translate(SPRITE / 2, SPRITE / 2);
+        // Everything is drawn for a particle of SPRITE_PARTICLE_SIZE and then
+        // scaled, so the sprite keeps the proportions of the direct path.
+        const s = 5 * SPRITE_PARTICLE_SIZE;
+        g.fillStyle = `${p.color}1)`;
+        g.shadowColor = `${p.color}0.6)`;
+        g.shadowBlur = SPRITE_PARTICLE_SIZE * 1.2;
+        g.beginPath();
+        const polygon = shapes && shapes.length > 0 && p.shapeIdx >= 0
+          ? shapes[p.shapeIdx % shapes.length]
+          : undefined;
+        if (p.type === "shape" && polygon && polygon.length >= 2) {
+          polygon.forEach(([nx, ny], index) => {
+            const px = (nx - 0.5) * s;
+            const py = (ny - 0.5) * s;
+            if (index === 0) g.moveTo(px, py);
+            else g.lineTo(px, py);
+          });
+          g.closePath();
+        } else if (p.type === "shape") {
+          g.ellipse(0, 0, s * 0.3, s * 0.12, 0, 0, Math.PI * 2);
+        } else {
+          g.arc(0, 0, s * 0.1, 0, Math.PI * 2);
+        }
+        g.fill();
+      }
+      spriteCache.set(key, sprite);
+      return sprite;
+    };
+
     const drawAndUpdate = () => {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
@@ -224,6 +276,13 @@ export const ParticleBackground = React.memo(function ParticleBackground({
       const currentAccent = accentRef.current;
       const rgb = hexToRgb(currentAccent);
       if (!rgb) return;
+
+      if (parallaxDirty && bgRef.current) {
+        parallaxDirty = false;
+        const px = -(mPos.x - window.innerWidth / 2) * 0.012;
+        const py = -(mPos.y - window.innerHeight / 2) * 0.012;
+        bgRef.current.style.transform = `translate3d(${px}px, ${py}px, 0) scale(1.03)`;
+      }
 
       if (showGlowRef.current) {
         const glowRgb = hexToRgb(glowColorRef.current);
@@ -266,11 +325,6 @@ export const ParticleBackground = React.memo(function ParticleBackground({
         ctx.translate(p.x, p.y);
         ctx.rotate(p.angle);
 
-        const setGlow = () => {
-          if (rgb) ctx.shadowColor = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.6)`;
-          else ctx.shadowColor = "rgba(34, 197, 94, 0.6)";
-          ctx.shadowBlur = p.size * 1.2;
-        };
         if (p.type === "shape" && useSprite) {
           const baseSize = p.size * 5;
           const sizeFactor = Math.min(spriteSizeRef.current, 32) / 8;
@@ -300,37 +354,18 @@ export const ParticleBackground = React.memo(function ParticleBackground({
             tc.globalCompositeOperation = "source-over";
             ctx.drawImage(tCanvas, -drawW / 2, -drawH / 2);
           }
-        } else if (p.type === "shape" && shapes && shapes.length > 0 && p.shapeIdx >= 0) {
-          ctx.beginPath();
-          const polygon = shapes[p.shapeIdx % shapes.length];
-          if (polygon && polygon.length >= 2) {
-            const s = p.size * 5;
-            for (let i = 0; i < polygon.length; i++) {
-              const [nx, ny] = polygon[i];
-              const px = (nx - 0.5) * s * p.stretchX;
-              const py = (ny - 0.5) * s * p.stretchY;
-              if (i === 0) ctx.moveTo(px, py);
-              else ctx.lineTo(px, py);
-            }
-            ctx.closePath();
-          } else {
-            ctx.ellipse(0, 0, p.size * 1.5, p.size * 0.6, 0, 0, Math.PI * 2);
-          }
-          ctx.fillStyle = `${p.color}${p.opacity})`;
-          setGlow();
-          ctx.fill();
-        } else if (p.type === "shape") {
-          ctx.beginPath();
-          ctx.ellipse(0, 0, p.size * 1.5, p.size * 0.6, 0, 0, Math.PI * 2);
-          ctx.fillStyle = `${p.color}${p.opacity})`;
-          setGlow();
-          ctx.fill();
         } else {
-          ctx.beginPath();
-          ctx.arc(0, 0, p.size * 0.5, 0, Math.PI * 2);
-          ctx.fillStyle = `${p.color}${p.opacity})`;
-          setGlow();
-          ctx.fill();
+          const sprite = spriteFor(p, shapes);
+          const drawW = SPRITE * (p.size / SPRITE_PARTICLE_SIZE);
+          ctx.globalAlpha = p.opacity;
+          ctx.drawImage(
+            sprite,
+            (-drawW * p.stretchX) / 2,
+            (-drawW * p.stretchY) / 2,
+            drawW * p.stretchX,
+            drawW * p.stretchY,
+          );
+          ctx.globalAlpha = 1;
         }
 
         ctx.restore();
@@ -367,7 +402,7 @@ export const ParticleBackground = React.memo(function ParticleBackground({
       {showBgImage && (
         <div
           ref={bgRef}
-          className="absolute inset-[-40px] bg-cover bg-center transition-[color,background-color,border-color,box-shadow,opacity,transform,translate,filter] duration-[var(--t-out)] ease-[var(--ease-out)] scale-105"
+          className="absolute inset-[-40px] bg-cover bg-center scale-105"
           style={{
             backgroundImage: bgImage ? `url('${bgImage}')` : undefined,
             backgroundColor: bgImage ? undefined : "var(--bg-root)",

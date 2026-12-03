@@ -142,7 +142,7 @@ export function SettingsView({
             : updateStatus?.state === 'not-available'
             ? t(L, 'Keine Updates gefunden.', 'No updates found.')
             : updateStatus?.state === 'error'
-              ? t(L, 'Update-Prüfung fehlgeschlagen. Später erneut versuchen.', 'Update check failed. Try again later.')
+              ? `${t(L, 'Update-Prüfung fehlgeschlagen.', 'Update check failed.')}${updateStatus.message ? ` ${updateStatus.message}` : ''} ${t(L, 'Später erneut versuchen.', 'Try again later.')}`
               : updateStatus?.state === 'disabled'
                 ? t(L, 'Dieser Build bringt keinen Updater mit; eine neue Version installierst du über ihr Installationspaket.', 'This build ships without an updater; a new version is installed through its installer.')
                 : t(L, 'Noch nicht geprüft. Ein Klick lädt und installiert eine neue Version.', 'Not checked yet. One click downloads and installs a new version.')

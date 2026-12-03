@@ -64,6 +64,9 @@ export const InstanceContextMenu: React.FC<InstanceContextMenuProps> = ({
   onCreateShortcut,
 }) => {
   const de = lang === "de";
+  // The core only creates Windows .lnk shortcuts; offering the entry on macOS
+  // would always end in an error toast.
+  const canCreateShortcut = navigator.userAgent.includes("Windows");
   const menuRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   const [active, setActive] = useState(0);
@@ -178,7 +181,7 @@ export const InstanceContextMenu: React.FC<InstanceContextMenuProps> = ({
       danger: true,
       run: onDelete,
     },
-  ];
+  ].filter((action) => action.id !== "shortcut" || canCreateShortcut);
 
   const runAction = (action: ContextMenuAction) => {
     if (!instance) return;

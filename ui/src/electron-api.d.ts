@@ -989,6 +989,11 @@ export interface LoadersApi {
   neoforgeVersions(): Promise<string[] | null>
 }
 
+export interface VersionsApi {
+  /** Core's cached Mojang manifest, `null` when it has neither network nor cache. */
+  manifest(): Promise<Array<{ id: string; type: string; releaseTime: string }> | null>
+}
+
 export interface ServersDatInstance {
   folderName: string
   written?: number
@@ -1188,6 +1193,7 @@ export interface BambooApi {
   window: WindowApi
   java: JavaApi
   loaders: LoadersApi
+  versions: VersionsApi
   servers: ServersApi
   screenshots: ScreenshotsApi
   updates: UpdatesApi

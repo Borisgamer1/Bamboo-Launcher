@@ -7,6 +7,28 @@ version, so every release needs a block here in **both** languages.
 Group headings are fixed: `Neu` / `Besser` / `Behoben` / `Entfernt` for German,
 `New` / `Better` / `Fixed` / `Removed` for English.
 
+## 0.2.11 - 2026-12-03
+
+### Behoben
+
+- **Sidebar und Desktop-Layout sind zurück:** Tailwind schreibt seine Haltepunkte in der neuen Medien-Syntax (`width >= …`), die ältere WebKit-Versionen unter macOS komplett verwerfen. Damit fiel jede Größenanpassung aus: keine Seitenleiste, Handy-Layout im Vollbild, einspaltige Einstellungen. Der Build schreibt sie jetzt als `min-width`/`max-width`, was jeder WebView versteht.
+- **Kein Ruckeln mehr:** Jede Mausbewegung schrieb ein neues `transform` auf das bildschirmgroße, gefilterte Hintergrundbild und ließ es 350 ms nachziehen; dazu kamen 40 Schatten-Füllungen pro Frame für die Partikel. Der Versatz läuft jetzt einmal pro Frame, die Partikel werden als fertige Sprites gezeichnet.
+- **Microsoft-Anmeldung klappt beim ersten Versuch:** Der lokale Anmelde-Server lauschte nur auf IPv4, während Browser `localhost` zuerst über IPv6 (`::1`) auflösen. Er lauscht jetzt auf beiden und antwortet, egal welchen Weg der Browser nimmt.
+- **Instanz erstellen steht nicht mehr leer da:** Die Versionsliste kommt jetzt aus dem Kern, der das Mojang-Manifest ohnehin mit Sechs-Stunden-Cache und zwei Servern vorhält – also auch offline und hinter einem Proxy. Schlägt es fehl, fragt die Oberfläche selbst nach und nennt den Grund samt „Erneut laden“, statt nur leer dazustehen.
+- **Der Update-Knopf verschwindet nicht mehr:** Während der Prüfung blieb nur ein blasser, kaum lesbarer Knopf übrig. Jetzt dreht sich ein Spinner, der Knopf bleibt lesbar, und ein Fehlschlag nennt den Grund aus dem Kern statt nur „fehlgeschlagen“.
+- **Minecraft startet auf dem Mac jetzt auch ohne eigenes Java:** Die von Mojang geladene Runtime liegt unter `jre.bundle/Contents/Home`, nicht unter `bin/java`; der Launcher fand sie nicht und setzte außerdem kein Ausführungsrecht. Beides ist behoben, und Java 8/16 auf Apple Silicon nutzt wie beim offiziellen Launcher die x64-Runtime (über Rosetta 2).
+- **Java-Suche und Verknüpfung auf dem Mac:** Der Launcher findet installiertes Java jetzt auch in `~/Library/Java/JavaVirtualMachines`, in Mojangs eigener Runtime und in Homebrew – wichtig, weil aus dem Finder gestartete Apps den Shell-`PATH` nicht erben. Die Windows-Verknüpfung erscheint im Kontextmenü nicht mehr auf macOS.
+
+### Fixed
+
+- **Sidebar and desktop layout are back:** Tailwind writes its breakpoints in the newer media syntax (`width >= …`), which older WebKit builds on macOS drop altogether. Every size adaptation was gone: no sidebar, phone layout in fullscreen, single-column settings. The build now emits `min-width`/`max-width`, which every WebView understands.
+- **No more stutter:** every mouse move wrote a new `transform` onto the full-screen, filtered background image and let it trail for 350 ms; on top of that came 40 shadowed fills per frame for the particles. The offset now runs once per frame and the particles are drawn from finished sprites.
+- **Microsoft sign-in works on the first try:** the local sign-in server only listened on IPv4 while browsers resolve `localhost` to IPv6 (`::1`) first. It now listens on both and answers whichever way the browser goes.
+- **Creating an instance no longer stands empty:** the version list now comes from the core, which keeps the Mojang manifest with a six-hour cache and two hosts anyway — so it arrives offline and behind a proxy too. If that fails, the UI asks on its own and names the reason plus a “Try again” instead of just standing there empty.
+- **The update button no longer disappears:** while checking, only a faded, barely readable button was left. It now shows a spinner, stays readable, and a failure names the reason from the core instead of just “failed”.
+- **Minecraft now starts on a Mac without its own Java:** Mojang's runtime lives in `jre.bundle/Contents/Home`, not `bin/java`; the launcher never found it and also left the files without execute permission. Both are fixed, and Java 8/16 on Apple Silicon uses the x64 runtime like the official launcher (via Rosetta 2).
+- **Java discovery and shortcuts on a Mac:** the launcher now also finds Java in `~/Library/Java/JavaVirtualMachines`, Mojang's own runtime and Homebrew — which matters because Finder-launched apps do not inherit the shell `PATH`. The Windows shortcut entry no longer appears in the macOS context menu.
+
 ## 0.2.10 - 2026-11-29
 
 ### Neu

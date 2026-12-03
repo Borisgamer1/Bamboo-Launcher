@@ -786,7 +786,12 @@ async fn repair_installs_a_missing_version_from_mojang() {
     );
     assert!(mock.hits("/version_manifest_v2.json") >= 1);
     assert_eq!(
-        read(&game_root.join("versions").join(VERSION_ID).join(format!("{VERSION_ID}.jar"))),
+        read(
+            &game_root
+                .join("versions")
+                .join(VERSION_ID)
+                .join(format!("{VERSION_ID}.jar"))
+        ),
         fixture.client_jar
     );
     assert_eq!(
@@ -913,6 +918,100 @@ async fn unknown_versions_report_the_manifest_as_the_cause() {
 fn platform_keys_are_stable_for_tests() {
     assert_eq!(runtime_platform_key(&platform()), "windows-x64");
     assert_eq!(platform().classpath_separator(), ';');
+}
+
+/// Mojang's macOS runtime has no `bin/java`; the JDK sits in
+/// `jre.bundle/Contents/Home`, and only the manifest's `executable` flag makes
+/// it startable. The installer must find it there instead of failing.
+#[tokio::test]
+async fn macos_runtime_installs_from_the_jre_bundle_layout() {
+    let java = b"fake-mac-java".to_vec();
+    let relative = format!(
+        "jre.bundle/Contents/Home/bin/{}",
+        if cfg!(windows) { "java.exe" } else { "java" }
+    );
+
+    let java_bytes = java.clone();
+    let relative_for_manifest = relative.clone();
+    let mock = start_mock(move |base| {
+        let (mut routes, _) = build_fixture(base, false, 0);
+        let manifest = json!({
+            "files": {
+                relative_for_manifest.clone(): {
+                    "type": "file",
+                    "executable": true,
+                    "downloads": { "raw": {
+                        "url": format!("{base}/java/{relative_for_manifest}"),
+                        "sha1": hash(&java_bytes),
+                        "size": java_bytes.len()
+                    }}
+                },
+                "conf": { "type": "directory" }
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let all = json!({
+            "mac-os-arm64": {
+                "java-runtime-gamma": [{
+                    "version": { "name": "17.0.21.1-1" },
+                    "manifest": {
+                        "url": format!("{base}/java/manifest.json"),
+                        "sha1": hash(&manifest),
+                        "size": manifest.len()
+                    }
+                }]
+            }
+        })
+        .to_string()
+        .into_bytes();
+
+        routes.push(route("/java/all.json", all));
+        routes.push(route("/java/manifest.json", manifest));
+        routes.push(route(
+            &format!("/java/{relative_for_manifest}"),
+            java_bytes.clone(),
+        ));
+        routes
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let game_root = dir.path().join("minecraft");
+    let platform = PlatformInfo {
+        name: "osx".to_string(),
+        arch: "arm64".to_string(),
+        version: String::new(),
+    };
+    let report = Installer::new(dir.path().join("cache"))
+        .with_endpoints(
+            vec![format!("{}/version_manifest_v2.json", mock.base)],
+            mock.base.clone(),
+            format!("{}/java/all.json", mock.base),
+        )
+        .with_platform(platform)
+        .with_downloader(bamboo_launcher::download::Downloader::new().with_concurrency(4))
+        .install_version(&game_root, VERSION_ID, &InstallOptions::default(), |_| {})
+        .await
+        .expect("macOS-Installation muss durchlaufen");
+
+    let installed = report.java.expect("Java wurde installiert");
+    let expected = game_root.join("java/java-runtime-gamma").join(&relative);
+    assert_eq!(installed.java_path, expected);
+    assert_eq!(read(&expected), java);
+    assert!(
+        java::candidate_paths_in(&game_root)
+            .iter()
+            .any(|path| path == &expected),
+        "der Launcher muss die macOS-Runtime wiederfinden"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&expected).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "bin/java muss ausführbar sein");
+    }
 }
 
 fn collect_files(directory: &Path, out: &mut Vec<String>) {

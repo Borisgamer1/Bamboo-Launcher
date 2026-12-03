@@ -47,11 +47,12 @@ pub fn parse_java_major(value: &str) -> Option<u32> {
     if clean.is_empty() {
         return None;
     }
-    if let Some(rest) = clean.strip_prefix("1.") {
-        let major = rest.split(['.', '_', '-', '+']).next()?;
-        return major.parse().ok();
-    }
-    clean.split(['.', '_', '-', '+']).next()?.parse().ok()
+    // `1.8.0_402` and Mojang's `8u74-cacert…` both mean 8. Splitting on `.`,
+    // `_`, `-` and `+` missed the `u` form and made every Java 8 runtime look
+    // unreadable, so the leading digits decide.
+    let rest = clean.strip_prefix("1.").unwrap_or(clean);
+    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 /// Liest die Properties-Zeilen von `-XshowSettings:properties`.
@@ -129,16 +130,32 @@ pub async fn probe_java(path: &Path) -> Result<JavaRuntime> {
 /// Löst einen Nutzerpfad auf: Datei, Installationsverzeichnis oder `bin/java`.
 pub fn resolve_java_executable(path: &Path) -> PathBuf {
     if path.is_dir() {
-        let candidate = java_binary(path);
-        if candidate.is_file() {
+        if let Some(candidate) = java_candidates(path)
+            .into_iter()
+            .find(|candidate| candidate.is_file())
+        {
             return candidate;
-        }
-        let nested = path.join("jre").join("bin").join(java_name());
-        if nested.is_file() {
-            return nested;
         }
     }
     path.to_path_buf()
+}
+
+/// Every layout a JDK home comes in: plain `bin/java`, a macOS `.jdk` bundle
+/// (`Contents/Home`) and Mojang's runtime (`jre.bundle/Contents/Home`).
+fn java_candidates(home: &Path) -> Vec<PathBuf> {
+    vec![
+        java_binary(home),
+        home.join("Contents")
+            .join("Home")
+            .join("bin")
+            .join(java_name()),
+        home.join("jre.bundle")
+            .join("Contents")
+            .join("Home")
+            .join("bin")
+            .join(java_name()),
+        home.join("jre").join("bin").join(java_name()),
+    ]
 }
 
 fn java_name() -> &'static str {
@@ -159,7 +176,7 @@ pub fn candidate_paths() -> Vec<PathBuf> {
 }
 
 /// Kandidaten inklusive der vom Launcher selbst installierten Runtimes unter
-/// `<game_root>/java/<komponente>/bin/java`.
+/// `<game_root>/java/<komponente>` (macOS: `jre.bundle/Contents/Home/bin/java`).
 pub fn candidate_paths_in(game_root: &Path) -> Vec<PathBuf> {
     let mut found: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -180,42 +197,81 @@ pub fn candidate_paths_in(game_root: &Path) -> Vec<PathBuf> {
         }
     }
 
-    for root in scan_roots(game_root) {
-        collect_java_from(&root, 3, &mut found);
+    // Mojang's own launcher nests its runtime under
+    // `runtime/<component>/<platform>/<component>/bin/java` on Windows and
+    // `.../jre.bundle/Contents/Home/bin/java` on macOS, so this one root needs
+    // a deeper walk. The other roots keep the cheap depth.
+    collect_java_from(&game_root.join("runtime"), 7, &mut found);
+    for (root, depth) in scan_roots(game_root) {
+        collect_java_from(&root, depth, &mut found);
+    }
+    #[cfg(target_os = "macos")]
+    for base in ["/opt/homebrew/opt", "/usr/local/opt"] {
+        collect_homebrew_java(Path::new(base), &mut found);
     }
 
     found.into_iter().collect()
 }
 
-fn scan_roots(game_root: &Path) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+/// Search roots plus the depth each one needs. Homebrew is handled separately
+/// by [`collect_homebrew_java`], so its `opt` folder is not walked wholesale.
+fn scan_roots(game_root: &Path) -> Vec<(PathBuf, usize)> {
+    let mut roots: Vec<(PathBuf, usize)> = Vec::new();
 
-    // Von Mojang verwaltete Runtimes liegen tief verschachtelt im Spielverzeichnis.
-    roots.push(game_root.join("runtime"));
-    // Vom Installer geladene Runtimes: java/<komponente>/bin/java.
-    roots.push(game_root.join("java"));
+    // Vom Installer geladene Runtimes: java/<komponente> (macOS im jre.bundle).
+    roots.push((game_root.join("java"), 3));
 
     if cfg!(windows) {
         for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
             if let Some(base) = std::env::var_os(key) {
                 let base = PathBuf::from(base);
-                roots.push(base.join("Java"));
-                roots.push(base.join("Eclipse Adoptium"));
-                roots.push(base.join("Microsoft"));
-                roots.push(base.join("Zulu"));
-                roots.push(base.join("BellSoft"));
-                roots.push(base.join("Programs").join("Eclipse Adoptium"));
+                roots.push((base.join("Java"), 3));
+                roots.push((base.join("Eclipse Adoptium"), 3));
+                roots.push((base.join("Microsoft"), 3));
+                roots.push((base.join("Zulu"), 3));
+                roots.push((base.join("BellSoft"), 3));
+                roots.push((base.join("Programs").join("Eclipse Adoptium"), 3));
             }
         }
     } else {
-        roots.push(PathBuf::from("/usr/lib/jvm"));
-        roots.push(PathBuf::from("/usr/java"));
-        roots.push(PathBuf::from("/opt/java"));
-        roots.push(PathBuf::from("/Library/Java/JavaVirtualMachines"));
-        roots.push(home_dir().join(".sdkman").join("candidates").join("java"));
+        roots.push((PathBuf::from("/usr/lib/jvm"), 3));
+        roots.push((PathBuf::from("/usr/java"), 3));
+        roots.push((PathBuf::from("/opt/java"), 3));
+        roots.push((PathBuf::from("/Library/Java/JavaVirtualMachines"), 3));
+        roots.push((
+            home_dir().join(".sdkman").join("candidates").join("java"),
+            3,
+        ));
+        if cfg!(target_os = "macos") {
+            // A GUI app started from Finder does not inherit the shell PATH,
+            // so Homebrew's `java` symlink is usually invisible. The JDK
+            // bundles themselves are not.
+            roots.push((
+                home_dir()
+                    .join("Library")
+                    .join("Java")
+                    .join("JavaVirtualMachines"),
+                3,
+            ));
+        }
     }
 
     roots
+}
+
+/// Homebrew keeps JDKs in `opt/openjdk*`; only those entries are checked, so
+/// the scan does not walk every installed formula.
+#[cfg(target_os = "macos")]
+fn collect_homebrew_java(base: &Path, out: &mut BTreeSet<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("openjdk") {
+            continue;
+        }
+        collect_java_from(&entry.path().join("libexec"), 2, out);
+    }
 }
 
 fn collect_java_from(root: &Path, depth: usize, out: &mut BTreeSet<PathBuf>) {
@@ -229,8 +285,10 @@ fn collect_java_from(root: &Path, depth: usize, out: &mut BTreeSet<PathBuf>) {
         return;
     }
 
-    let binary = java_binary(root);
-    if binary.is_file() {
+    if let Some(binary) = java_candidates(root)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+    {
         out.insert(binary);
         return;
     }
@@ -364,8 +422,45 @@ mod tests {
         assert_eq!(parse_java_major("17.0.10"), Some(17));
         assert_eq!(parse_java_major("21"), Some(21));
         assert_eq!(parse_java_major("\"21.0.1\""), Some(21));
+        assert_eq!(parse_java_major("8u74-cacert462b08"), Some(8));
+        assert_eq!(parse_java_major("8u51"), Some(8));
         assert_eq!(parse_java_major(""), None);
         assert_eq!(parse_java_major("openjdk"), None);
+    }
+
+    #[test]
+    fn finds_java_inside_a_macos_jdk_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("temurin-17.jdk");
+        let home = bundle.join("Contents").join("Home");
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        let binary = home.join("bin").join(java_name());
+        std::fs::write(&binary, b"java").unwrap();
+
+        assert_eq!(resolve_java_executable(&bundle), binary);
+
+        let mut found = BTreeSet::new();
+        collect_java_from(dir.path(), 3, &mut found);
+        assert!(found.contains(&binary), "JDK-Bundle muss gefunden werden");
+    }
+
+    #[test]
+    fn finds_java_inside_mojangs_runtime_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let component = dir.path().join("java-runtime-gamma");
+        let home = component.join("jre.bundle").join("Contents").join("Home");
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        let binary = home.join("bin").join(java_name());
+        std::fs::write(&binary, b"java").unwrap();
+
+        assert_eq!(resolve_java_executable(&component), binary);
+
+        let mut found = BTreeSet::new();
+        collect_java_from(dir.path(), 3, &mut found);
+        assert!(
+            found.contains(&binary),
+            "Mojang-Runtime muss gefunden werden"
+        );
     }
 
     #[test]
