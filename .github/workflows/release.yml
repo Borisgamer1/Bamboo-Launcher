@@ -238,10 +238,18 @@ jobs:
           node scripts/verify-release.mjs "$TAG" --skip-checksums
 
       # Erst nachdem Feed und Prüfung stehen, wird das Release "Latest":
-      # ein unvollständiger Feed lässt die vorige Version aktuell.
+      # ein unvollständiger Feed lässt die vorige Version aktuell. Ein alter
+      # Tag (workflow_dispatch) darf Latest nicht zurücksetzen.
       - name: Release als aktuell markieren
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
-        run: gh release edit "$TAG" --latest
+        run: |
+          current=$(gh release view --json tagName -q .tagName 2>/dev/null || true)
+          newest=$(printf '%s\n%s\n' "$current" "$TAG" | sort -V | tail -n1)
+          if [ -z "$current" ] || [ "$newest" = "$TAG" ]; then
+            gh release edit "$TAG" --latest
+          else
+            echo "Älterer Tag $TAG bleibt ohne Latest-Markierung (aktuell: $current)"
+          fi
