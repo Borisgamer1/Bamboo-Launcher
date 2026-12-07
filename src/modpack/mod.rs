@@ -71,7 +71,7 @@ pub enum ModpackError {
     InvalidManifest(String),
 
     #[error(
-        "Für CurseForge-Modpacks wird ein CurseForge-API-Key benötigt. Trage ihn in den Einstellungen ein."
+        "Für CurseForge-Modpacks wird ein CurseForge-API-Key benötigt. Der Launcher bringt ihn mit – prüfe, ob du eine aktuelle Version hast."
     )]
     MissingCurseForgeKey,
 
@@ -351,7 +351,7 @@ pub struct ModpackImporter {
     java_path: Option<PathBuf>,
     installer: Installer,
     install_progress: Option<Arc<dyn Fn(InstallEvent) + Send + Sync>>,
-    curseforge_key: Option<String>,
+    curseforge_keys: Vec<String>,
     curseforge_api_base: Option<String>,
     curseforge_cdn_base: Option<String>,
 }
@@ -364,7 +364,7 @@ impl ModpackImporter {
             cache_dir,
             java_path: None,
             install_progress: None,
-            curseforge_key: None,
+            curseforge_keys: Vec::new(),
             curseforge_api_base: None,
             curseforge_cdn_base: None,
         }
@@ -393,8 +393,22 @@ impl ModpackImporter {
     /// API-Key für CurseForge-Packs. Ohne Key lehnt der Import ein solches
     /// Pack mit einer klaren Meldung ab, statt es halb zu installieren.
     pub fn with_curseforge_key(mut self, key: Option<String>) -> Self {
-        self.curseforge_key = key.filter(|value| !value.trim().is_empty());
+        self.curseforge_keys = key.into_iter().collect();
         self
+    }
+
+    /// Alle mitgelieferten Keys; der Client probiert sie der Reihe nach.
+    pub fn with_curseforge_keys(mut self, keys: Vec<String>) -> Self {
+        self.curseforge_keys = keys;
+        self
+    }
+
+    /// Erster Key – damit läuft auch der CDN-Download.
+    fn curseforge_key(&self) -> Option<&str> {
+        self.curseforge_keys
+            .iter()
+            .map(String::as_str)
+            .find(|key| !key.trim().is_empty())
     }
 
     /// Nur für Tests: API und CDN auf einen lokalen Server zeigen lassen.
@@ -484,7 +498,11 @@ impl ModpackImporter {
         let version_id = self.bind_version(game_root, &instance, &plan).await?;
 
         let diff = diff_pack(&plan, &previous, &ledger, &instance.dir);
-        let download = fetch_files(download_specs(&diff.downloads, &instance.dir)).await?;
+        let download = fetch_files(
+            download_specs(&diff.downloads, &instance.dir),
+            self.curseforge_key(),
+        )
+        .await?;
 
         // Overrides sind auch bei kleinen Updates dabei: sie enthalten die
         // Konfiguration, die zur neuen Pack-Version gehört. Entpackt wird erst
@@ -748,12 +766,14 @@ impl ModpackImporter {
     /// eine Datei aufgelöst werden muss – ein Update ohne Änderungen läuft so
     /// auch ohne Key.
     fn curseforge_client(&self) -> Result<CurseForgeClient> {
-        let Some(key) = self.curseforge_key.clone() else {
+        if self.curseforge_key().is_none() {
             return Err(ModpackError::MissingCurseForgeKey);
-        };
+        }
         let mut client = match &self.curseforge_api_base {
-            Some(base) => CurseForgeClient::with_base(Some(key), base.clone())?,
-            None => CurseForgeClient::new(Some(key))?,
+            Some(base) => {
+                CurseForgeClient::with_base_keys(self.curseforge_keys.clone(), base.clone())?
+            }
+            None => CurseForgeClient::new_with_keys(self.curseforge_keys.clone())?,
         };
         if let Some(cdn) = &self.curseforge_cdn_base {
             client = client.with_cdn_base(cdn.clone());
@@ -1011,7 +1031,11 @@ impl ModpackImporter {
         // Ein einzelner Netzwerkfehler darf einen 300-Mod-Pack nicht verwerfen.
         // Der zweite Durchlauf lädt nur, was noch fehlt: `download_all` prüft
         // Größe und SHA-1 und überspringt vollständige Dateien.
-        let download = fetch_files(download_specs(&plan.downloads, &instance.dir)).await?;
+        let download = fetch_files(
+            download_specs(&plan.downloads, &instance.dir),
+            self.curseforge_key(),
+        )
+        .await?;
         let overrides = extract_overrides(
             archive_path.to_path_buf(),
             instance.dir.clone(),
@@ -1039,11 +1063,17 @@ impl ModpackImporter {
 /// Lädt die angegebenen Dateien; erst mit voller Parallelität, bei einem
 /// Fehler noch einmal nacheinander. Der zweite Lauf überspringt alles, was
 /// schon vollständig auf der Platte liegt.
-async fn fetch_files(specs: Vec<FileSpec>) -> Result<crate::download::DownloadReport> {
+async fn fetch_files(
+    specs: Vec<FileSpec>,
+    curseforge_key: Option<&str>,
+) -> Result<crate::download::DownloadReport> {
     let fallback = specs.clone();
-    match Downloader::new().download_all(specs, |_| {}).await {
+    let key = curseforge_key.map(str::to_string);
+    let downloader = Downloader::new().with_forge_api_key(key.clone());
+    match downloader.download_all(specs, |_| {}).await {
         Ok(report) => Ok(report),
         Err(first) => Downloader::new()
+            .with_forge_api_key(key)
             .with_concurrency(1)
             .download_all(fallback, |_| {})
             .await

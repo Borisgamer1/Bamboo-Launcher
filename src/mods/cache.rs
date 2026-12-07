@@ -62,6 +62,52 @@ impl IdentityCache {
         self.dirty = true;
     }
 
+    /// Wie `get`, akzeptiert aber bei gleicher Dateigröße eine geänderte
+    /// Änderungszeit. Repacker und Kopierer schreiben JARs neu, ohne ihren
+    /// Inhalt zu ändern; ohne diese Toleranz fielen Name und Icon weg und
+    /// müssten erneut gesucht werden. Der zweite Wert sagt, ob der Treffer
+    /// exakt ist: ein nur gleich großer Treffer kann zu ersetztem Inhalt
+    /// gehören und darf die Erkennung nicht als erledigt gelten lassen.
+    pub fn get_fuzzy(&self, key: &str, size: u64, modified: u64) -> Option<(&Identified, bool)> {
+        let entry = self.entries.get(key)?;
+        if entry.size != size {
+            return None;
+        }
+        Some((&entry.identified, entry.modified == modified))
+    }
+
+    /// Eintrag unabhängig von Größe und Änderungszeit. Beim Ersetzen einer
+    /// Datei stehen die neuen Werte noch nicht fest, der alte Eintrag aber
+    /// liefert den Projektnamen, den ein Update nicht überschreiben darf.
+    pub fn peek(&self, key: &str) -> Option<&Identified> {
+        self.entries.get(key).map(|entry| &entry.identified)
+    }
+
+    /// Entfernt den Eintrag einer gelöschten oder ersetzten Datei.
+    pub fn remove(&mut self, key: &str) -> bool {
+        if self.entries.remove(key).is_some() {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Benennt den Eintrag einer Datei um. Deaktivieren ändert nur den
+    /// Dateinamen (`x.jar` → `x.jar.disabled`), nicht den Inhalt; ohne das
+    /// Umbenennen fehlten Name und Icon bis zur nächsten Suche.
+    pub fn rename(&mut self, from: &str, to: &str) -> bool {
+        if from == to || self.entries.contains_key(to) {
+            return false;
+        }
+        let Some(entry) = self.entries.remove(from) else {
+            return false;
+        };
+        self.entries.insert(to.to_string(), entry);
+        self.dirty = true;
+        true
+    }
+
     /// Schreibfehler dürfen den Inhalt-Tab nicht stören; dann bleibt der
     /// Speicher eben ungenutzt.
     pub fn save(&mut self, instance_dir: &Path) {
@@ -123,6 +169,40 @@ mod tests {
         assert!(cache.get("mods/a.jar", 11, 20).is_none());
         assert!(cache.get("mods/a.jar", 10, 21).is_none());
         assert!(cache.get("mods/a.jar", 10, 20).is_some());
+    }
+
+    #[test]
+    fn a_touched_file_keeps_its_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cache = IdentityCache::load(dir.path());
+        cache.insert("mods/a.jar".to_string(), 10, 20, identified("A"));
+
+        // Gleiche Größe, neue Änderungszeit: Repacker und Kopierer schreiben
+        // die Datei neu, ohne ihren Inhalt zu ändern.
+        assert_eq!(
+            cache.get_fuzzy("mods/a.jar", 10, 21).map(|(_, exact)| exact),
+            Some(false)
+        );
+        assert_eq!(
+            cache.get_fuzzy("mods/a.jar", 10, 20).map(|(_, exact)| exact),
+            Some(true)
+        );
+        assert!(cache.get_fuzzy("mods/a.jar", 11, 20).is_none());
+        assert!(cache.get_fuzzy("mods/b.jar", 10, 20).is_none());
+    }
+
+    #[test]
+    fn renaming_and_removing_only_touch_their_own_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cache = IdentityCache::load(dir.path());
+        cache.insert("mods/a.jar".to_string(), 10, 20, identified("A"));
+
+        assert!(cache.rename("mods/a.jar", "mods/a.jar.disabled"));
+        assert!(cache.get("mods/a.jar", 10, 20).is_none());
+        assert!(cache.get("mods/a.jar.disabled", 10, 20).is_some());
+        assert!(!cache.rename("mods/a.jar", "mods/b.jar"));
+        assert!(cache.remove("mods/a.jar.disabled"));
+        assert!(!cache.remove("mods/a.jar.disabled"));
     }
 
     #[test]

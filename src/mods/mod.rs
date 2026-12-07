@@ -2,8 +2,8 @@
 //!
 //! Die beiden Quellen unterscheiden sich in mehr als der URL: Modrinth vergibt
 //! String-IDs und liefert Download-Links direkt mit, CurseForge nutzt numerische
-//! IDs, verlangt einen API-Key und darf Downloads ohne Zustimmung des Autors
-//! verweigern. Beide werden hier auf dieselben Typen abgebildet, damit Auflösung,
+//! IDs, verlangt einen API-Key und nennt die Download-Adresse oft gar nicht.
+//! Beide werden hier auf dieselben Typen abgebildet, damit Auflösung,
 //! Installation und Bestandsdatei nur einen Weg kennen.
 
 use crate::download::DownloadError;
@@ -96,11 +96,6 @@ pub enum ModError {
 
     #[error("{0}")]
     NoDownload(String),
-
-    #[error(
-        "CurseForge erlaubt für '{0}' keinen Download durch Dritte – lade die Datei im Browser."
-    )]
-    DistributionBlocked(String),
 
     #[error("Diese Datei ist bei CurseForge nicht mehr verfügbar: {0}")]
     FileUnavailable(String),
@@ -507,9 +502,16 @@ impl AnyProvider {
     }
 
     pub fn from_source(source: ModSource, api_key: Option<String>) -> Result<Self> {
+        Self::from_source_keys(source, api_key.into_iter().collect())
+    }
+
+    /// Wie [`from_source`](Self::from_source), aber mit allen mitgelieferten
+    /// Keys. CurseForge probiert sie der Reihe nach; ein für die Suche
+    /// gesperrter Key verhindert so nicht den Rest.
+    pub fn from_source_keys(source: ModSource, keys: Vec<String>) -> Result<Self> {
         match source {
             ModSource::Modrinth => Self::modrinth(),
-            ModSource::CurseForge => Self::curseforge(api_key),
+            ModSource::CurseForge => Ok(Self::CurseForge(CurseForgeClient::new_with_keys(keys)?)),
         }
     }
 }

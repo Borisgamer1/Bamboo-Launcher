@@ -1,6 +1,11 @@
 //! Sitzungsspeicher: Microsoft- und Minecraft-Tokens liegen im Anmeldedaten-
-//! Speicher des Systems (Windows Credential Manager, macOS Keychain, Secret
-//! Service unter Linux) – nie in einer Datei und nie in den Einstellungen.
+//! Speicher des Systems (Windows Credential Manager, Secret Service unter
+//! Linux) – nie in den Einstellungen.
+//!
+//! Unter macOS kommt der Schlüsselbund bewusst nicht zum Einsatz: Ohne
+//! Signatur und Notarisierung fragt macOS bei jedem Zugriff nach der Erlaubnis,
+//! und der Dialog kehrt bei jedem Start wieder. Dort liegt die Sitzung
+//! stattdessen in einer Datei, die nur der angemeldete Benutzer lesen darf.
 //!
 //! Unter Windows nimmt der Credential Manager pro Eintrag höchstens 2560 Byte
 //! UTF-16 auf, also 1280 Zeichen. Ein Token-Satz ist deutlich größer, deshalb
@@ -14,6 +19,9 @@
 use crate::auth::{AuthError, LoginOutcome, MicrosoftAuth};
 use crate::launcher::{Account, UserType};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -38,7 +46,7 @@ const MANIFEST_PREFIX: &str = "bamboo-session-v1:";
 
 #[derive(Debug, Error)]
 pub enum SessionError {
-    #[error("Anmeldedaten-Speicher: {0}")]
+    #[error("Sitzungsspeicher: {0}")]
     Backend(String),
 
     #[error("Der Anmeldedaten-Speicher ist nicht verfügbar: {0}")]
@@ -551,6 +559,245 @@ impl SecretStore for KeyringStore {
 
     fn erase(&self) -> Result<()> {
         erase_secret(self, &self.entry)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sitzungsdatei (macOS)
+// ---------------------------------------------------------------------------
+
+fn file_error(error: std::io::Error) -> SessionError {
+    SessionError::Backend(format!("Sitzungsdatei: {error}"))
+}
+
+/// Schreibt eine Datei so, dass nur ihr Besitzer sie lesen kann.
+///
+/// `mode` wirkt bei `OpenOptions` nur, wenn die Datei neu entsteht. Deshalb
+/// setzt ein zweiter Schritt die Rechte auch bei einer vorhandenen Datei – ein
+/// Rest eines abgebrochenen Schreibvorgangs darf nicht offen liegen bleiben.
+fn write_private(path: &Path, secret: &str) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(file_error)?;
+    file.write_all(secret.as_bytes()).map_err(file_error)?;
+    file.sync_all().map_err(file_error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(file_error)?;
+    }
+    Ok(())
+}
+
+/// Sitzung in einer Datei im Launcher-Ordner.
+///
+/// macOS fragt für jeden Schlüsselbund-Zugriff nach der Erlaubnis, solange die
+/// App nicht signiert und notarisiert ist. Der Dialog lässt sich nicht dauerhaft
+/// bestätigen und kommt bei jedem Start wieder – für eine Anmeldung, die ohne
+/// ihn funktioniert, ist das der falsche Ort. Die Datei gehört dem angemeldeten
+/// Benutzer und ist auf `0600` gesetzt, also für andere Konten nicht lesbar.
+#[derive(Debug, Clone)]
+pub struct FileStore {
+    path: PathBuf,
+}
+
+impl Default for FileStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileStore {
+    pub fn new() -> Self {
+        Self {
+            path: crate::config::default_config_dir().join("session.json"),
+        }
+    }
+
+    /// Eigener Pfad für Tests.
+    pub fn with_path(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+impl SecretStore for FileStore {
+    fn write(&self, secret: &str) -> Result<()> {
+        let Some(parent) = self.path.parent() else {
+            return Err(SessionError::Backend(
+                "Sitzungsdatei ohne Ordner".to_string(),
+            ));
+        };
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(file_error)?;
+        }
+        // Erst vollständig in eine Nachbardatei, dann umbenennen: Ein Absturz
+        // mittendrin darf keine halbe Sitzung hinterlassen.
+        let temp = self.path.with_extension("json.tmp");
+        write_private(&temp, secret)?;
+        std::fs::rename(&temp, &self.path).map_err(file_error)?;
+        Ok(())
+    }
+
+    fn read(&self) -> Result<Option<String>> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(secret) if secret.is_empty() => Ok(None),
+            Ok(secret) => Ok(Some(secret)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(file_error(error)),
+        }
+    }
+
+    fn erase(&self) -> Result<()> {
+        // Ein abgebrochener Schreibvorgang kann die Nachbardatei hinterlassen.
+        let _ = std::fs::remove_file(self.path.with_extension("json.tmp"));
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(file_error(error)),
+        }
+    }
+}
+
+/// Die Ablage, die der Launcher auf dieser Plattform benutzt.
+///
+/// macOS kommt ohne Schlüsselbund aus (siehe [`FileStore`]); Windows und Linux
+/// behalten den Anmeldedaten-Speicher des Systems.
+#[cfg(target_os = "macos")]
+pub type SystemStore = FileStore;
+#[cfg(not(target_os = "macos"))]
+pub type SystemStore = KeyringStore;
+
+// ---------------------------------------------------------------------------
+// Ausfallsichere Ablage
+// ---------------------------------------------------------------------------
+
+/// `true`, sobald der System-Speicher die Sitzung nicht halten konnte.
+///
+/// Dann liegt sie nur im Arbeitsspeicher: Die Anmeldung funktioniert, das
+/// Konto überlebt aber keinen Neustart. Die Oberfläche liest dieses Flag und
+/// warnt genau davor.
+static STORAGE_DEGRADED: AtomicBool = AtomicBool::new(false);
+
+/// Konnte die Sitzung nicht im System-Speicher abgelegt werden?
+pub fn storage_degraded() -> bool {
+    STORAGE_DEGRADED.load(Ordering::Relaxed)
+}
+
+fn set_storage_degraded(value: bool) {
+    STORAGE_DEGRADED.store(value, Ordering::Relaxed);
+}
+
+fn is_store_unavailable(error: &SessionError) -> bool {
+    matches!(
+        error,
+        SessionError::Unavailable(_) | SessionError::Backend(_)
+    )
+}
+
+/// Sitzung für die Dauer des Prozesses, wenn der System-Speicher nicht
+/// schreiben durfte. Prozessweit dieselbe: `session_manager()` wird bei jedem
+/// Aufruf neu gebaut, und ein frischer Speicher wäre nach dem ersten Aufruf
+/// wieder leer.
+fn fallback_memory() -> &'static MemoryStore {
+    static MEMORY: std::sync::OnceLock<MemoryStore> = std::sync::OnceLock::new();
+    MEMORY.get_or_init(MemoryStore::new)
+}
+
+/// System-Speicher mit Rückfall auf den Arbeitsspeicher.
+///
+/// Der System-Speicher bleibt die erste Wahl. Verweigert er den Zugriff (oder
+/// fehlt er ganz), landet die Sitzung im Arbeitsspeicher: die Anmeldung
+/// funktioniert, das Konto überlebt aber keinen Neustart – und
+/// [`storage_degraded`] sagt der Oberfläche, dass sie davor warnen muss.
+///
+/// Generisch über den inneren Speicher, damit Tests den verweigerten Fall
+/// nachstellen können.
+#[derive(Debug, Clone, Default)]
+pub struct ResilientStore<S: SecretStore = SystemStore> {
+    store: S,
+}
+
+impl ResilientStore<SystemStore> {
+    pub fn new() -> Self {
+        Self {
+            store: SystemStore::default(),
+        }
+    }
+}
+
+impl<S: SecretStore> ResilientStore<S> {
+    /// Rückfall-Speicher um eine beliebige Ablage (Tests).
+    pub fn with_store(store: S) -> Self {
+        Self { store }
+    }
+}
+
+impl<S: SecretStore> SecretStore for ResilientStore<S> {
+    fn write(&self, secret: &str) -> Result<()> {
+        // Zuerst in den Speicher: selbst wenn der System-Speicher den
+        // Schreibvorgang verweigert, bleibt die Anmeldung nutzbar.
+        fallback_memory().write(secret)?;
+        match self.store.write(secret) {
+            Ok(()) => {
+                set_storage_degraded(false);
+                Ok(())
+            }
+            Err(error) if is_store_unavailable(&error) => {
+                set_storage_degraded(true);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read(&self) -> Result<Option<String>> {
+        match self.store.read() {
+            // Nur ein tatsächlich gelesener Datensatz belegt, dass der
+            // Speicher wieder funktioniert. Ein leerer Eintrag sagt nichts
+            // über den letzten Schreibversuch: sonst verschwände die Warnung,
+            // obwohl die Sitzung weiter nur im Arbeitsspeicher liegt.
+            Ok(Some(secret)) => {
+                set_storage_degraded(false);
+                Ok(Some(secret))
+            }
+            Ok(None) => fallback_memory().read(),
+            Err(error) if is_store_unavailable(&error) => {
+                set_storage_degraded(true);
+                fallback_memory().read()
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Abmelden muss auch ohne System-Speicher gelingen – sonst bliebe der
+    /// Nutzer in einer Sitzung gefangen, die er gerade beenden will. Der
+    /// Arbeitsspeicher ist danach leer. Bleibt die Sitzung im System-Speicher
+    /// trotzdem lesbar (etwa eine nur lesbare Sitzungsdatei), ist Erfolg eine
+    /// Lüge: Der nächste Start würde den Nutzer wieder anmelden. Dann kommt
+    /// der Fehler zurück.
+    fn erase(&self) -> Result<()> {
+        let _ = fallback_memory().erase();
+        match self.store.erase() {
+            Ok(()) => {
+                set_storage_degraded(false);
+                Ok(())
+            }
+            Err(error) if is_store_unavailable(&error) => {
+                set_storage_degraded(true);
+                if matches!(self.store.read(), Ok(Some(_))) {
+                    Err(error)
+                } else {
+                    Ok(())
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -1073,5 +1320,137 @@ mod tests {
             manager.store().read().unwrap().is_none(),
             "beschädigte Sitzung muss verworfen werden"
         );
+    }
+
+    /// Der Fall, für den `ResilientStore` existiert: der System-Speicher
+    /// verweigert den Zugriff. Die Anmeldung muss trotzdem klappen und die
+    /// Warnung gesetzt bleiben, bis wirklich wieder gespeichert wird.
+    #[test]
+    fn a_denied_store_keeps_the_session_in_memory() {
+        struct Denied;
+        impl SecretStore for Denied {
+            fn write(&self, _: &str) -> Result<()> {
+                Err(SessionError::Unavailable("verweigert".to_string()))
+            }
+            fn read(&self) -> Result<Option<String>> {
+                Err(SessionError::Unavailable("verweigert".to_string()))
+            }
+            fn erase(&self) -> Result<()> {
+                Err(SessionError::Unavailable("verweigert".to_string()))
+            }
+        }
+
+        struct Empty;
+        impl SecretStore for Empty {
+            fn write(&self, _: &str) -> Result<()> {
+                Err(SessionError::Backend("kein Zugriff".to_string()))
+            }
+            fn read(&self) -> Result<Option<String>> {
+                Ok(None)
+            }
+            fn erase(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let _ = fallback_memory().erase();
+        let store = ResilientStore::with_store(Denied);
+        assert!(
+            store.write("geheim").is_ok(),
+            "Anmeldung darf nicht scheitern"
+        );
+        assert!(storage_degraded(), "die Oberfläche muss warnen können");
+        assert_eq!(store.read().unwrap().as_deref(), Some("geheim"));
+        assert!(
+            storage_degraded(),
+            "der Rückfall darf die Warnung nicht löschen"
+        );
+
+        // Ein leerer Schlüsselbund belegt nicht, dass gespeichert wurde.
+        let _ = fallback_memory().erase();
+        let empty = ResilientStore::with_store(Empty);
+        assert_eq!(empty.read().unwrap(), None);
+        assert!(
+            storage_degraded(),
+            "Ok(None) darf die Warnung nicht aufheben"
+        );
+        assert!(empty.erase().is_ok());
+    }
+
+    /// Ein Abmelden, das die Sitzung nicht wirklich entfernt, darf nicht als
+    /// Erfolg gelten – sonst wäre der Nutzer beim nächsten Start wieder drin.
+    #[test]
+    fn a_session_that_survives_erasing_is_reported() {
+        struct Stubborn;
+
+        impl SecretStore for Stubborn {
+            fn write(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn read(&self) -> Result<Option<String>> {
+                Ok(Some("noch da".to_string()))
+            }
+            fn erase(&self) -> Result<()> {
+                Err(SessionError::Backend("nur lesbar".to_string()))
+            }
+        }
+
+        let store = ResilientStore::with_store(Stubborn);
+        assert!(
+            store.erase().is_err(),
+            "eine weiter lesbare Sitzung ist nicht abgemeldet"
+        );
+    }
+
+    #[test]
+    fn file_store_round_trips_a_session_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("neu").join("session.json");
+        let store = FileStore::with_path(&path);
+
+        assert_eq!(store.read().unwrap(), None, "noch keine Sitzung");
+        assert!(store.erase().is_ok(), "Löschen ohne Datei ist kein Fehler");
+
+        store.write("geheim").unwrap();
+        assert_eq!(store.read().unwrap().as_deref(), Some("geheim"));
+        store.write("neu").unwrap();
+        assert_eq!(store.read().unwrap().as_deref(), Some("neu"));
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "die Nachbardatei darf nach dem Umbenennen nicht liegen bleiben"
+        );
+
+        store.erase().unwrap();
+        assert_eq!(store.read().unwrap(), None);
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_file_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        FileStore::with_path(&path).write("geheim").unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "andere Benutzer dürfen nicht lesen");
+    }
+
+    /// Der macOS-Weg über einen Neustart: derselbe Pfad, neue Instanz.
+    #[test]
+    fn a_file_backed_session_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+
+        let manager = SessionManager::new(FileStore::with_path(&path));
+        manager.save(&outcome("mc-token", Some("refresh"))).unwrap();
+
+        let restarted = SessionManager::new(FileStore::with_path(&path));
+        let loaded = restarted.load().unwrap().expect("Sitzung nach Neustart");
+        assert_eq!(loaded.username, "TestUser");
+        assert_eq!(loaded.minecraft_access_token, "mc-token");
+        assert_eq!(loaded.refresh_token(), Some("refresh"));
     }
 }

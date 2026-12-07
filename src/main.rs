@@ -17,7 +17,7 @@ use bamboo_launcher::mods::{
     self, install_plan, plan_install, AnyProvider, Loader, ModLedger, ModProvider, ModSource,
     ModTarget, ResolveOptions, SearchQuery,
 };
-use bamboo_launcher::token_store::{self, KeyringStore, SessionManager};
+use bamboo_launcher::token_store::{self, ResilientStore, SessionManager};
 use bamboo_launcher::version;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -78,7 +78,7 @@ async fn main() -> anyhow::Result<()> {
                     );
                     match session_manager().save(&outcome) {
                         Ok(_) => println!(
-                            "[launcher] Sitzung im Anmeldedaten-Speicher gespeichert – der nächste Start meldet automatisch an."
+                            "[launcher] Sitzung gespeichert – der nächste Start meldet automatisch an."
                         ),
                         Err(error) => println!(
                             "[launcher] Angemeldet, aber das Speichern der Sitzung schlug fehl: {error}"
@@ -91,7 +91,7 @@ async fn main() -> anyhow::Result<()> {
         }
         "logout" => {
             match session_manager().clear() {
-                Ok(()) => println!("[launcher] Sitzung aus dem Credential Store entfernt."),
+                Ok(()) => println!("[launcher] Sitzung entfernt."),
                 Err(error) => println!("[launcher] Sitzung konnte nicht entfernt werden: {error}"),
             }
             Ok(())
@@ -344,8 +344,8 @@ async fn prepare(
 
 const OFFLINE_USER: &str = "Player";
 
-fn session_manager() -> SessionManager<KeyringStore> {
-    SessionManager::new(KeyringStore::new())
+fn session_manager() -> SessionManager<ResilientStore> {
+    SessionManager::new(ResilientStore::new())
 }
 
 /// Lädt die gespeicherte Sitzung beim Start und erneuert sie bei Bedarf – ohne Browser.
@@ -930,7 +930,7 @@ async fn mods_command(game_root: &Path, args: &[String]) -> anyhow::Result<()> {
 
 async fn mods_search(args: &[String]) -> anyhow::Result<()> {
     let source = source_flag(args)?;
-    let provider = AnyProvider::from_source(source, curseforge_key())?;
+    let provider = AnyProvider::from_source_keys(source, curseforge_keys())?;
     let loader = match flag_value(args, "--loader") {
         Some(value) => Some(parse_loader(&value)?),
         None => None,
@@ -1039,7 +1039,7 @@ async fn mods_install(game_root: &Path, args: &[String]) -> anyhow::Result<()> {
     target.validate()?;
 
     let source = source_flag(args)?;
-    let provider = AnyProvider::from_source(source, curseforge_key())?;
+    let provider = AnyProvider::from_source_keys(source, curseforge_keys())?;
 
     let mut ledger = ModLedger::load(&instance.dir)?;
     let installed = ledger.installed_projects(&instance.dir);
@@ -1083,7 +1083,8 @@ async fn mods_install(game_root: &Path, args: &[String]) -> anyhow::Result<()> {
         anyhow::bail!("Pflichtabhängigkeiten fehlen – es wurde nichts installiert.");
     }
 
-    let report = install_plan(&provider, &instance, &plan, &Downloader::new(), &mut ledger).await?;
+    let downloader = Downloader::new().with_forge_api_key(curseforge_key());
+    let report = install_plan(&provider, &instance, &plan, &downloader, &mut ledger).await?;
     for file in &report.files {
         println!(
             "[mods] {} ({}, {} KB)",
@@ -1118,6 +1119,7 @@ async fn import_modpack_command(game_root: &Path, settings: &LauncherSettings, a
     };
     let requested_name = flag_value(args, "--name");
     let importer = ModpackImporter::new(config::default_cache_dir())
+        .with_curseforge_keys(curseforge_keys())
         .with_java_path(settings.java_path.clone())
         .with_install_progress(progress_printer());
 
@@ -1180,15 +1182,21 @@ fn parse_loader(value: &str) -> anyhow::Result<Loader> {
     })
 }
 
-/// Jeder Build bringt den CurseForge-Key mit. Nur
-/// `BAMBOO_CURSEFORGE_API_KEY` überschreibt ihn für Entwicklung und Tests;
+/// Jeder Build bringt dieselben CurseForge-Keys mit. Nur
+/// `BAMBOO_CURSEFORGE_API_KEY` überschreibt sie für Entwicklung und Tests;
 /// Keys aus Einstellungsdateien gelten nicht mehr.
+fn curseforge_keys() -> Vec<String> {
+    if let Ok(value) = std::env::var("BAMBOO_CURSEFORGE_API_KEY") {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return vec![value];
+        }
+    }
+    config::bundled_curseforge_api_keys()
+}
+
 fn curseforge_key() -> Option<String> {
-    std::env::var("BAMBOO_CURSEFORGE_API_KEY")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(config::bundled_curseforge_api_key)
+    curseforge_keys().into_iter().next()
 }
 
 /// Alle Argumente ab `skip`, ohne Flags und deren Werte.

@@ -3,5 +3,10 @@
   "identifier": "default",
   "description": "Permissions for the main launcher window",
   "windows": ["main"],
-  "permissions": ["core:default", "core:window:default", "dialog:default"]
+  "permissions": [
+    "core:default",
+    "core:window:default",
+    "core:window:allow-start-dragging",
+    "dialog:default"
+  ]
 }

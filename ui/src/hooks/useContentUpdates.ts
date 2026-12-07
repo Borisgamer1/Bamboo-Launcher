@@ -21,6 +21,12 @@ interface UseContentUpdatesOptions {
   setInstances: React.Dispatch<React.SetStateAction<Instance[]>>
   updateTargets: React.RefObject<Map<string, UpdateTarget>>
   updatingAll: React.RefObject<boolean>
+  /**
+   * Changes when files gain a project id (recognition finished). The first
+   * check often runs before the hash lookup answered, so without this the
+   * instance showed "no updates" until the five-minute interval.
+   */
+  identityKey?: string
   addToast: (toast: { type: 'success' | 'error' | 'info' | 'warning'; message: string }) => void
 }
 
@@ -38,6 +44,7 @@ export function useContentUpdates({
   setInstances,
   updateTargets,
   updatingAll,
+  identityKey = '',
   addToast,
 }: UseContentUpdatesOptions): {
   checkingUpdates: boolean
@@ -45,16 +52,25 @@ export function useContentUpdates({
 } {
   const t = translations[lang]
   const [checkingUpdates, setCheckingUpdates] = useState(false)
+  const runningRef = useRef(false)
+  const rerunRef = useRef(false)
 
-  const checkContentUpdates = async (options: { report?: boolean } = {}): Promise<void> => {
+  const runContentCheck = async (options: { report?: boolean } = {}): Promise<void> => {
     const items = contentRef.current?.length ? contentRef.current : (inst.content || [])
     /** id -> result of this run; merged into the live list instead of swapping it. */
     const checks = new Map<string, { updateAvailable: boolean; versionNumber?: string }>()
     const renamed = new Map<string, string>()
     // Worlds are user data on disk, not a store file that gets replaced in place;
     // a newer "world" release is a different world, so it is not an update.
+    // Disabled files are skipped too: an update would replace the disabled
+    // jar with an enabled one and silently turn the mod back on.
     const itemsToCheck = items.filter(
-      (c) => c.projectId && c.source && c.versionNumber && categoryForTab(c.type) !== 'worlds',
+      (c) =>
+        c.projectId &&
+        c.source &&
+        c.versionNumber &&
+        !c.fileName?.toLowerCase().endsWith('.disabled') &&
+        categoryForTab(c.type) !== 'worlds',
     )
     if (itemsToCheck.length === 0) {
       setCheckingUpdates(false)
@@ -99,10 +115,19 @@ export function useContentUpdates({
       if (batched) {
         const resolved = new Set(batched.resolved.map((file) => file.toLowerCase()))
         const updates = new Map(batched.updates.map((entry) => [entry.file.toLowerCase(), entry]))
+        // A renamed file is still the same project. Matching by project id
+        // keeps its update visible instead of leaving it to a version list
+        // per file every single time.
+        const byProject = new Map(
+          batched.updates
+            .filter((entry) => entry.projectId)
+            .map((entry) => [entry.projectId.toLowerCase(), entry]),
+        )
         queue = []
         for (const item of itemsToCheck) {
-          const file = String(item.fileName || '').toLowerCase()
-          const hit = updates.get(file)
+          const file = String(renamed.get(item.id) || item.fileName || '').toLowerCase()
+          const project = String(item.projectId || '').toLowerCase()
+          const hit = (project ? byProject.get(project) : undefined) || updates.get(file)
           if (hit) {
             counts.updates += 1
             updateTargets.current.set(item.id, {
@@ -201,6 +226,25 @@ export function useContentUpdates({
     }
   }
 
+  // Ein zweiter Lauf während einer Prüfung verschob nur Spinner und Zähler
+  // des ersten. Er läuft deshalb genau einmal danach.
+  const checkContentUpdates = async (options: { report?: boolean } = {}): Promise<void> => {
+    if (runningRef.current) {
+      rerunRef.current = true
+      return
+    }
+    runningRef.current = true
+    try {
+      await runContentCheck(options)
+    } finally {
+      runningRef.current = false
+      if (rerunRef.current) {
+        rerunRef.current = false
+        void checkRef.current()
+      }
+    }
+  }
+
   const checkRef = useRef(checkContentUpdates)
   useEffect(() => {
     checkRef.current = checkContentUpdates
@@ -218,7 +262,9 @@ export function useContentUpdates({
       clearTimeout(timer)
       clearInterval(interval)
     }
-  }, [initialInstanceId, activeTab, updatingAll])
+    // `identityKey` startet die Prüfung neu, sobald erkannte Dateien ihre
+    // Projekt-ID bekommen haben.
+  }, [initialInstanceId, activeTab, updatingAll, identityKey])
 
   return { checkingUpdates, checkContentUpdates }
 }

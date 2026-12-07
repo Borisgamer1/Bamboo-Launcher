@@ -835,10 +835,9 @@ async fn curseforge_falls_back_to_the_cdn_and_installs() {
 }
 
 #[tokio::test]
-async fn curseforge_blocks_download_without_distribution_permission() {
+async fn curseforge_falls_back_to_the_cdn_when_the_api_withholds_the_url() {
     let mock = start_mock(|request| match request.path() {
         "/mods/123/files/238222/download-url" => status(403),
-        "/mods/123" => ok(json!({"data": {"id": 123, "allowModDistribution": false}})),
         _ => status(404),
     })
     .await;
@@ -865,8 +864,50 @@ async fn curseforge_blocks_download_without_distribution_permission() {
         dependencies: Vec::new(),
     };
 
-    let error = client.download(&version).await.unwrap_err();
-    assert!(matches!(error, ModError::DistributionBlocked(_)));
+    // Die API liefert keinen Link – die Datei liegt trotzdem unter ihrer ID
+    // auf dem CDN. Der Download darf deswegen nicht als „verboten“ enden.
+    let download = client.download(&version).await.unwrap();
+    assert_eq!(
+        download.url,
+        "https://edge.forgecdn.net/files/238/222/example.jar"
+    );
+}
+
+#[tokio::test]
+async fn curseforge_moves_on_to_the_next_key_when_one_is_rejected() {
+    let mock = start_mock(|request| {
+        if request.header("x-api-key") == Some("blocked") {
+            return Response {
+                status: 403,
+                body: b"Forbidden: API Key missing or invalid".to_vec(),
+            };
+        }
+        match request.path() {
+            "/mods/394468" => ok(json!({
+                "data": {
+                    "id": 394468,
+                    "name": "Sodium",
+                    "slug": "sodium",
+                    "summary": "Rendering",
+                    "downloadCount": 100,
+                    "authors": [{"name": "jellysquid3"}]
+                }
+            })),
+            _ => status(404),
+        }
+    })
+    .await;
+
+    let client = CurseForgeClient::with_base_keys(
+        vec!["blocked".to_string(), "good".to_string()],
+        &mock.base,
+    )
+    .unwrap();
+    let project = client.project("394468").await.unwrap();
+    assert_eq!(project.title, "Sodium");
+    let requests = mock.requests();
+    assert_eq!(requests[0].header("x-api-key"), Some("blocked"));
+    assert_eq!(requests[1].header("x-api-key"), Some("good"));
 }
 
 // ---------------------------------------------------------------------------

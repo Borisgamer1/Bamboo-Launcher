@@ -80,17 +80,26 @@ export const ModsFilters: React.FC<ModsFiltersProps> = ({
       </div>
 
       <div className="flex flex-col lg:flex-row gap-4 items-stretch flex-1 min-h-0 max-lg:overflow-y-auto max-lg:pr-1 custom-scrollbar">
-        <div className={`w-full lg:w-64 shrink-0 flex flex-col gap-4 bg-surface border border-hairline rounded-2xl p-4 shadow-2xl h-fit max-h-[calc(100vh-16rem)] overflow-y-auto custom-scrollbar lg:max-h-full ${source === "modrinth" ? "lg:min-h-0 lg:overflow-hidden" : ""}`}>
-          <div className="flex shrink-0 items-center gap-2 text-micro font-medium text-ink-secondary uppercase border-b border-hairline pb-2.5 tracking-label">
+                  {/* Die Mindesthöhen unten sind auf das kleinste Fenster (700 px)
+              abgestimmt: drei Kategorie-Zeilen bleiben sichtbar, beide
+              Auswahlfelder liegen vollständig darunter. Darüber wächst die
+              Liste. Wer Abstände oder Schriftgrößen ändert, muss die Zahlen
+              mitprüfen – sonst schiebt sich die Liste wieder über die
+              Auswahlfelder. */}
+          <div className={`w-full lg:w-64 shrink-0 flex flex-col gap-4 lg:gap-3 bg-surface border border-hairline rounded-2xl p-4 lg:pb-2 shadow-2xl h-fit max-h-[calc(100vh-16rem)] overflow-y-auto custom-scrollbar lg:max-h-full ${source === "modrinth" ? "lg:min-h-0" : ""}`}>
+          <div className="flex shrink-0 items-center gap-2 text-micro font-medium text-ink-secondary uppercase border-b border-hairline pb-2.5 lg:pb-1.5 tracking-label">
             <Filter className="w-3.5 h-3.5 text-accent"  />
 
             {source === "modrinth" ? t.filterModDatabase : t.curseforgeSearch}
           </div>
 
           {source === "modrinth" && (
-          <div className="flex flex-col gap-1 lg:min-h-0">
+          <div className="flex flex-col gap-1 lg:min-h-[8rem] lg:flex-1">
             <label className="shrink-0 text-micro font-medium text-ink-tertiary uppercase mb-1.5 text-left block tracking-label">{t.categories}</label>
-            <div className="flex flex-col gap-0.5">
+            {/* Die Liste scrollt selbst. Ohne eigenes Overflow schrumpfte sie
+                auf lg unter ihre Inhaltshöhe und die Versions-/Seiten-Auswahl
+                darunter wurde von den Kategorie-Knöpfen überdeckt. */}
+            <div className="flex flex-col gap-0.5 lg:min-h-[6.5rem] lg:flex-1 lg:overflow-y-auto custom-scrollbar lg:pr-1">
               {categoriesList.map((cat) => {
                 const isSelected = selectedCategory === cat.id;
                 return (
@@ -113,7 +122,7 @@ export const ModsFilters: React.FC<ModsFiltersProps> = ({
           )}
 
           {isGlobal && (
-          <div className="flex shrink-0 flex-col gap-1.5 mt-1">
+          <div className="relative z-10 flex shrink-0 flex-col gap-1.5 mt-1 lg:mt-0">
             <label className="text-micro font-medium text-ink-tertiary uppercase text-left block tracking-label">{t.minecraftVersionLabel}</label>
             <select
               value={selectedVersion}
@@ -127,7 +136,7 @@ export const ModsFilters: React.FC<ModsFiltersProps> = ({
           </div>
           )}
 
-          <div className="flex shrink-0 flex-col gap-1.5 mt-1">
+          <div className="relative z-10 flex shrink-0 flex-col gap-1.5 mt-1 lg:mt-0">
             <label className="text-micro font-medium text-ink-tertiary uppercase text-left block tracking-label">{t.itemsPerPage}</label>
             <select
               value={pageSize}

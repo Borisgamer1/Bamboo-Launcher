@@ -339,8 +339,12 @@ export interface DownloadModPayload {
   projectVersionId?: string
   /** Store version number, for update checks after a restart. */
   versionNumber?: string
-  /** Project title, used as the world name when the archive has no folder of its own. */
+  /** Project title, used as the world name and as the cached display name. */
   title?: string
+  /** Modrinth/CurseForge slug, so links and recognition survive a restart. */
+  slug?: string
+  /** Project icon, so the content list does not lose it on the next start. */
+  iconUrl?: string
 }
 
 export interface DownloadModResult {
@@ -415,6 +419,14 @@ export interface LaunchProgress {
 export interface ContentFilePayload {
   folderName: string
   type: string
+}
+
+export interface ContentActionResult {
+  success: boolean
+  /** New name on disk; the row must follow `x.jar` ↔ `x.jar.disabled`. */
+  fileName?: string
+  error?: string
+  code?: string
 }
 
 export interface HashContentFilesPayload {
@@ -926,6 +938,11 @@ export interface ModsApi {
   listContentFiles(data: ContentFilePayload): Promise<string[]>
   identifyContentFiles(data: HashContentFilesPayload): Promise<IdentifyContentFilesResult>
   deleteContentFile(data: ContentFilePayload & { fileName: string }): Promise<boolean>
+  /** Renames `x.jar` to `x.jar.disabled` (or back) so the game obeys the switch. */
+  setContentEnabled(data: ContentFilePayload & {
+    fileName: string
+    enabled: boolean
+  }): Promise<ContentActionResult | undefined>
   onModpackProgress(callback: (data: ModpackInstallProgress) => void): Unsubscribe
 }
 
@@ -1157,8 +1174,23 @@ export interface ShopItem {
 
 export interface ShopCatalog {
   items: ShopItem[]
-  source: "remote" | "local"
+  source: "remote" | "cache" | "local"
+  /** Which host served the live catalog. */
+  via?: "github" | "cdn"
   error?: string
+}
+
+export interface CosmeticMirrorReport {
+  added: number
+  updated: number
+  removed: number
+  kept: number
+  failed: number
+}
+
+export interface CosmeticInstallResult {
+  items: InstalledCosmetic[]
+  mirror: CosmeticMirrorReport
 }
 
 export interface CosmeticsApi {
@@ -1168,7 +1200,7 @@ export interface CosmeticsApi {
   remove(payload: { file: string }): Promise<InstalledCosmetic[] | undefined>
   shop(): Promise<ShopCatalog | undefined>
   shopPreview(id: string): Promise<CosmeticPreview | undefined>
-  install(payload: { id: string }): Promise<InstalledCosmetic[] | undefined>
+  install(payload: { id: string }): Promise<CosmeticInstallResult | undefined>
   instances(): Promise<CosmeticInstanceStatus[] | undefined>
 }
 
@@ -1218,6 +1250,8 @@ declare global {
     signedIn: boolean
     pending: boolean
     tokenStoreDegraded: boolean
+    /** Nur beim Abmelden: Die Sitzung blieb trotz Fehler gespeichert. */
+    error?: string
     account: MicrosoftAccountStatus | null
   }
 

@@ -19,6 +19,8 @@ pub struct UpdateEntry {
     pub file: String,
     pub version_number: String,
     pub version_id: String,
+    /// Projekt-ID: bleibt gleich, wenn die Datei umbenannt wurde.
+    pub project_id: String,
     pub game_versions: Vec<String>,
     pub loaders: Vec<String>,
     pub url: String,
@@ -49,7 +51,11 @@ struct RawVersion {
     #[serde(default)]
     id: String,
     #[serde(default)]
+    project_id: String,
+    #[serde(default)]
     version_number: String,
+    #[serde(default)]
+    date_published: Option<String>,
     #[serde(default)]
     game_versions: Vec<String>,
     #[serde(default)]
@@ -127,6 +133,14 @@ pub async fn check_at(
             report.resolved.push(file.clone());
             continue;
         }
+        // Eine neuere installierte Version (z. B. eine Beta, waehrend die
+        // neueste passende Version eine aeltere stabile ist) ist kein Update.
+        // Sonst zeigte die Sammelabfrage ein Update an, das die
+        // Einzelpruefung anschliessend als "bereits aktuell" verwirft.
+        if is_older_than_installed(installed, version) {
+            report.resolved.push(file.clone());
+            continue;
+        }
         let Some(entry) = entry_for(file, version) else {
             // Gemeldet, aber ohne nutzbaren Download: offen lassen, damit die
             // Einzelprüfung den Fall übernehmen kann.
@@ -154,6 +168,24 @@ fn same_version(installed: &RawVersion, candidate: &RawVersion) -> bool {
         && installed.version_number.trim() == candidate.version_number.trim()
 }
 
+/// Ist die vorgeschlagene Version aelter als die installierte?
+///
+/// Modrinths Zeitstempel sind ISO-8601 in UTC und damit als Text
+/// vergleichbar. Fehlt einer der beiden, bleibt es beim alten Verhalten.
+fn is_older_than_installed(installed: &RawVersion, candidate: &RawVersion) -> bool {
+    let installed = second_of(installed.date_published.as_deref().unwrap_or(""));
+    let candidate = second_of(candidate.date_published.as_deref().unwrap_or(""));
+    !installed.is_empty() && !candidate.is_empty() && candidate < installed
+}
+
+/// Nur die Sekunde vergleichen. Modrinth datiert in UTC, teils mit und teils
+/// ohne Sekundenbruchteile; der reine Textvergleich sortierte dieselbe
+/// Sekunde sonst unterschiedlich.
+fn second_of(date: &str) -> &str {
+    let date = date.trim();
+    date.get(..19).unwrap_or(date)
+}
+
 fn entry_for(file: &str, version: &RawVersion) -> Option<UpdateEntry> {
     let chosen = version
         .files
@@ -167,6 +199,7 @@ fn entry_for(file: &str, version: &RawVersion) -> Option<UpdateEntry> {
         file: file.to_string(),
         version_number: version.version_number.clone(),
         version_id: version.id.clone(),
+        project_id: version.project_id.clone(),
         game_versions: version.game_versions.clone(),
         loaders: version
             .loaders
@@ -210,7 +243,9 @@ mod tests {
     fn prefers_the_primary_file_of_a_version() {
         let version = RawVersion {
             id: "abc".to_string(),
+            project_id: "AANobbMI".to_string(),
             version_number: "2.0".to_string(),
+            date_published: None,
             game_versions: vec!["1.20.1".to_string()],
             loaders: vec!["Fabric".to_string()],
             files: vec![
@@ -229,6 +264,8 @@ mod tests {
         let entry = entry_for("mod.jar", &version).unwrap();
         assert_eq!(entry.file_name, "mod.jar");
         assert_eq!(entry.version_id, "abc");
+        // Die Projekt-ID bleibt auch nach einem Dateinamen-Wechsel gültig.
+        assert_eq!(entry.project_id, "AANobbMI");
         assert_eq!(entry.loaders, vec!["fabric".to_string()]);
     }
 
@@ -236,11 +273,35 @@ mod tests {
     fn skips_a_version_without_a_download() {
         let version = RawVersion {
             id: "abc".to_string(),
+            project_id: "AANobbMI".to_string(),
             version_number: "2.0".to_string(),
+            date_published: None,
             game_versions: Vec::new(),
             loaders: Vec::new(),
             files: Vec::new(),
         };
         assert!(entry_for("mod.jar", &version).is_none());
+    }
+
+    #[test]
+    fn an_older_candidate_is_not_an_update() {
+        // Ein neuerer Build (Beta) als die neueste stabile Version darf nicht
+        // als "Update verfügbar" erscheinen – die Einzelprüfung würde ihn
+        // sonst als "bereits aktuell" verwerfen.
+        let installed = RawVersion {
+            id: "beta".to_string(),
+            date_published: Some("2025-06-01T00:00:00Z".to_string()),
+            ..RawVersion::default()
+        };
+        let older = RawVersion {
+            id: "release".to_string(),
+            date_published: Some("2025-01-01T00:00:00Z".to_string()),
+            ..RawVersion::default()
+        };
+        assert!(is_older_than_installed(&installed, &older));
+        assert!(!is_older_than_installed(&older, &installed));
+        // Ohne Datum bleibt es beim alten Vergleich.
+        let undated = RawVersion::default();
+        assert!(!is_older_than_installed(&installed, &undated));
     }
 }

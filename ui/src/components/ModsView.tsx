@@ -174,9 +174,12 @@ export const ModsView = React.memo(function ModsView({ setActiveTab, searchQuery
   // braucht die Projekt-ID, um „Installiert“ statt „Installieren“ zu zeigen.
   // Der Kern schreibt sie beim Identifizieren in die Bestandsdatei, damit die
   // Erkennung auch nach einem Neustart erhalten bleibt.
+  // A ledger record alone carries only the project id. Title, icon, slug and
+  // the real version number are only in the identity cache; items without a
+  // slug are recognised once so those fields are stored instead of lost.
   const missingIdentityKey = contextInstance
     ? (contextInstance.content || [])
-        .filter((item) => item.type === 'mods' && item.fileName && !item.projectId)
+        .filter((item) => item.type === 'mods' && item.fileName && (!item.projectId || !item.slug))
         .map((item) => item.fileName)
         .sort()
         .join('|')
@@ -184,7 +187,7 @@ export const ModsView = React.memo(function ModsView({ setActiveTab, searchQuery
   useEffect(() => {
     if (!contextInstance || !setInstances || !missingIdentityKey) return;
     const missing = (contextInstance.content || [])
-      .filter((item) => item.type === 'mods' && item.fileName && !item.projectId)
+      .filter((item) => item.type === 'mods' && item.fileName && (!item.projectId || !item.slug))
       .map((item) => ({ fileName: item.fileName, type: 'mods' }));
     if (missing.length === 0) return;
     let cancelled = false;
@@ -551,6 +554,9 @@ export const ModsView = React.memo(function ModsView({ setActiveTab, searchQuery
         source: "modrinth",
         projectVersionId: pick.version.versionId,
         versionNumber: pick.version.versionNumber,
+        title: depHit.title,
+        ...(depHit.slug ? { slug: depHit.slug } : {}),
+        ...(depHit.icon_url ? { iconUrl: depHit.icon_url } : {}),
       });
       if (!result?.success) {
         addToast({
@@ -639,10 +645,10 @@ export const ModsView = React.memo(function ModsView({ setActiveTab, searchQuery
       if (category === 'mods' && !incompatible) {
         const deps = await fetchDependencies(mod, inst);
         for (const dep of deps) {
-          // Dependencies are Modrinth projects. The old check compared only the
-          // slug, while disk content stores the project id; a dependency with
-          // the two different values was therefore installed again and again.
-          if (!instanceHasProject(inst, undefined, dep.slug)) {
+          // Dependencies are Modrinth projects. The check must look at the
+          // project id as well: disk content stores that id, so a slug-only
+          // comparison installed the same dependency again and again.
+          if (!instanceHasProject(inst, dep.projectId, dep.slug)) {
             await installDependency(dep, inst);
           }
         }
@@ -670,6 +676,11 @@ export const ModsView = React.memo(function ModsView({ setActiveTab, searchQuery
         source,
         projectVersionId: version.versionId,
         versionNumber: version.versionNumber,
+        // The core writes these next to the file, so title, icon and slug are
+        // still there after a restart instead of being searched again.
+        title: mod.title,
+        ...(mod.slug ? { slug: mod.slug } : {}),
+        ...(mod.icon_url ? { iconUrl: mod.icon_url } : {}),
         ...(backgroundTaskId ? { taskId: backgroundTaskId } : {}),
       };
       const curseForgeFileId = source === 'curseforge' ? Number(version.versionId) : NaN;

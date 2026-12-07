@@ -180,6 +180,10 @@ pub struct Downloader {
     client: reqwest::Client,
     concurrency: usize,
     attempts: u32,
+    /// Der CurseForge-CDN verlangt seit Juli 2026 einen API-Key. Er wird nur
+    /// an `*.forgecdn.net` gesendet, nie an eine vom Server genannte fremde
+    /// Adresse – sonst würde ein einziger manipulierter Link den Key leaken.
+    forge_api_key: Option<String>,
 }
 
 impl Default for Downloader {
@@ -206,6 +210,7 @@ impl Downloader {
             client,
             concurrency: DEFAULT_CONCURRENCY,
             attempts: DEFAULT_ATTEMPTS,
+            forge_api_key: None,
         }
     }
 
@@ -214,7 +219,14 @@ impl Downloader {
             client,
             concurrency: DEFAULT_CONCURRENCY,
             attempts: DEFAULT_ATTEMPTS,
+            forge_api_key: None,
         }
+    }
+
+    /// Key für Downloads vom CurseForge-CDN. Leere Werte werden ignoriert.
+    pub fn with_forge_api_key(mut self, key: Option<String>) -> Self {
+        self.forge_api_key = key.filter(|value| !value.trim().is_empty());
+        self
     }
 
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
@@ -268,6 +280,7 @@ impl Downloader {
             };
             let client = self.client.clone();
             let attempts = self.attempts;
+            let forge_api_key = self.forge_api_key.clone();
             let counters = Arc::clone(&counters);
             let progress = Arc::clone(&progress);
             // Eigene Temp-Datei je Download, auch bei gleichem Ziel.
@@ -275,7 +288,14 @@ impl Downloader {
             temp_paths.push(temp.clone());
             tasks.spawn(async move {
                 let _permit = permit;
-                let outcome = download_into(&client, &file, &temp, attempts).await;
+                let outcome = download_into(
+                    &client,
+                    &file,
+                    &temp,
+                    attempts,
+                    forge_api_key.as_deref(),
+                )
+                .await;
                 match &outcome {
                     Ok(Outcome::Downloaded { bytes, replaced }) => {
                         counters.downloaded.fetch_add(1, Ordering::Relaxed);
@@ -431,6 +451,7 @@ async fn download_into(
     file: &FileSpec,
     temp: &Path,
     attempts: u32,
+    forge_api_key: Option<&str>,
 ) -> Result<Outcome> {
     if is_complete(&file.destination, file.size, file.sha1.as_deref()).await {
         return Ok(Outcome::Skipped);
@@ -455,7 +476,7 @@ async fn download_into(
     let mut last_error = None;
     for url in &file.urls {
         for attempt in 1..=attempts {
-            match fetch_to_file(client, file, temp, url).await {
+            match fetch_to_file(client, file, temp, url, forge_api_key).await {
                 Ok(bytes) => return Ok(Outcome::Downloaded { bytes, replaced }),
                 Err(error) => {
                     let retry = error.is_retryable() && attempt < attempts;
@@ -480,9 +501,13 @@ async fn fetch_to_file(
     file: &FileSpec,
     temp: &Path,
     url: &str,
+    forge_api_key: Option<&str>,
 ) -> Result<u64> {
-    let response = client
-        .get(url)
+    let mut request = client.get(url);
+    if let Some(key) = forge_api_key.filter(|_| is_forge_cdn(url)) {
+        request = request.header("x-api-key", key);
+    }
+    let response = request
         .send()
         .await
         .map_err(|error| network_error(url, error))?;
@@ -572,6 +597,16 @@ async fn write_stream(
         }
     }
     Ok(written)
+}
+
+/// Nur der CurseForge-CDN bekommt den API-Key zu sehen. Der Vergleich läuft
+/// über den Host, nicht über die Zeichenkette der URL: `https://evil.example/
+/// ?x=forgecdn.net` darf den Key nicht erhalten.
+fn is_forge_cdn(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "forgecdn.net" || host.ends_with(".forgecdn.net"))
 }
 
 fn temp_path(destination: &Path) -> PathBuf {
@@ -667,6 +702,15 @@ mod tests {
             None
         );
         assert_eq!(parse_retry_after(None), None);
+    }
+
+    #[test]
+    fn the_forge_key_only_goes_to_the_forge_cdn() {
+        assert!(is_forge_cdn("https://edge.forgecdn.net/files/1/2/x.jar"));
+        assert!(is_forge_cdn("https://mediafilez.forgecdn.net/files/1/2/x.jar"));
+        assert!(!is_forge_cdn("https://example.com/?x=forgecdn.net"));
+        assert!(!is_forge_cdn("https://forgecdn.net.evil.example/x.jar"));
+        assert!(!is_forge_cdn("https://piston-data.mojang.com/v1/objects/x"));
     }
 
     #[test]

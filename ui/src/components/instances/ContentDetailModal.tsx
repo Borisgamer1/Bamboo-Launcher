@@ -218,6 +218,11 @@ export const ContentDetailModal = ({
         ...(item.source ? { source: item.source } : {}),
         ...(ver.versionId ? { projectVersionId: ver.versionId } : {}),
         versionNumber: ver.version_number,
+        // Keep title, slug and icon next to the file so the content list can
+        // show them after a restart without searching the stores again.
+        title: item.name,
+        ...(item.slug ? { slug: item.slug } : {}),
+        ...(item.iconUrl ? { iconUrl: item.iconUrl } : {}),
       };
       if (ver.curseforgeFileId) payload.curseforgeFileId = ver.curseforgeFileId;
       else payload.downloadUrl = ver.url;

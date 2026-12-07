@@ -1,10 +1,11 @@
 //! Kleiner HTTP-Layer für die Mod-APIs.
 //!
-//! Beide Quellen brauchen dasselbe: JSON, Retry bei 429/5xx, klare Fehler mit
-//! Provider-Namen und ein optionales Header-Feld (der CurseForge-API-Key).
+//! Beide Quellen brauchen dasselbe: JSON, Retry bei 429/5xx und klare Fehler
+//! mit Provider-Namen. CurseForge bekommt zusätzlich einen API-Key, bei
+//! mehreren Keys mit automatischem Wechsel.
 
 use super::{ModError, ModSource, Result};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, RETRY_AFTER};
+use reqwest::header::{ACCEPT, RETRY_AFTER};
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 
@@ -18,7 +19,14 @@ pub(crate) struct ApiClient {
     client: reqwest::Client,
     base: String,
     provider: ModSource,
-    headers: HeaderMap,
+    /// Wechselnde API-Keys (CurseForge). Ein abgelehnter Key darf die Anfrage
+    /// nicht scheitern lassen, solange ein weiterer hinterlegt ist: CurseForge
+    /// sperrt einzelne Keys durchaus nur für bestimmte Endpunkte.
+    api_keys: Vec<String>,
+    /// Zuletzt akzeptierter Key. CurseForge lehnt den gebündelten Primär-Key
+    /// bei der Suche ab; ohne dieses Gedächtnis würde jede Anfrage erneut mit
+    /// einem 403 beginnen.
+    preferred_key: std::sync::Mutex<Option<String>>,
 }
 
 impl ApiClient {
@@ -40,18 +48,20 @@ impl ApiClient {
             client,
             base: base.into().trim_end_matches('/').to_string(),
             provider,
-            headers: HeaderMap::new(),
+            api_keys: Vec::new(),
+            preferred_key: std::sync::Mutex::new(None),
         })
     }
 
-    pub fn with_header(mut self, name: &'static str, value: String) -> Result<Self> {
-        let name = HeaderName::from_static(name);
-        let value = HeaderValue::from_str(&value).map_err(|error| ModError::Provider {
-            provider: self.provider.label(),
-            message: format!("Ungültiger Header-Wert: {error}"),
-        })?;
-        self.headers.insert(name, value);
-        Ok(self)
+    /// Keys, die der Reihe nach versucht werden, wenn die API einen ablehnt.
+    /// Leere Einträge fallen weg; ohne Keys wird kein `x-api-key` gesendet.
+    pub fn with_api_keys(mut self, keys: Vec<String>) -> Self {
+        self.api_keys = keys
+            .into_iter()
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty())
+            .collect();
+        self
     }
 
     pub async fn get<T: DeserializeOwned>(
@@ -130,91 +140,145 @@ impl ApiClient {
             });
         }
         let url = format!("{}{}", self.base, path);
-        let mut last_error: Option<ModError> = None;
-
-        for attempt in 1..=ATTEMPTS {
-            let mut request = self
-                .client
-                .request(method.clone(), &url)
-                .query(query)
-                .header(ACCEPT, "application/json");
-            for (name, value) in &self.headers {
-                request = request.header(name, value);
+        let mut ordered: Vec<&str> = self.api_keys.iter().map(String::as_str).collect();
+        let preferred = self
+            .preferred_key
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(preferred) = preferred {
+            if let Some(position) = ordered.iter().position(|key| *key == preferred) {
+                let key = ordered.remove(position);
+                ordered.insert(0, key);
             }
-            if let Some(body) = body {
-                request = request.json(body);
-            }
+        }
+        let keys: Vec<Option<&str>> = if ordered.is_empty() {
+            vec![None]
+        } else {
+            ordered.into_iter().map(Some).collect()
+        };
+        'keys: for (key_index, key) in keys.iter().enumerate() {
+            let mut last_error: Option<ModError> = None;
 
-            let response = match request.send().await {
-                Ok(response) => response,
-                Err(error) => {
-                    let retryable = error.is_timeout() || error.is_connect() || error.is_request();
-                    last_error = Some(ModError::Network {
-                        provider: self.provider.label(),
-                        message: error.to_string(),
-                    });
-                    if retryable && attempt < ATTEMPTS {
-                        tokio::time::sleep(backoff(attempt)).await;
-                        continue;
+            for attempt in 1..=ATTEMPTS {
+                let mut request = self
+                    .client
+                    .request(method.clone(), &url)
+                    .query(query)
+                    .header(ACCEPT, "application/json");
+                if let Some(key) = key {
+                    request = request.header("x-api-key", *key);
+                }
+                if let Some(body) = body {
+                    request = request.json(body);
+                }
+
+                let response = match request.send().await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let retryable =
+                            error.is_timeout() || error.is_connect() || error.is_request();
+                        last_error = Some(ModError::Network {
+                            provider: self.provider.label(),
+                            message: error.to_string(),
+                        });
+                        if retryable && attempt < ATTEMPTS {
+                            tokio::time::sleep(backoff(attempt)).await;
+                            continue;
+                        }
+                        break;
                     }
-                    break;
+                };
+
+                let status = response.status().as_u16();
+                let retry_after = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs)
+                    .map(|delay| delay.min(MAX_DELAY));
+
+                if let Some(length) = response.content_length() {
+                    if length > MAX_BODY_BYTES as u64 {
+                        return Err(ModError::Provider {
+                            provider: self.provider.label(),
+                            message: format!("Antwort von {path} ist zu groß ({length} Byte)."),
+                        });
+                    }
                 }
-            };
 
-            let status = response.status().as_u16();
-            let retry_after = response
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .map(Duration::from_secs)
-                .map(|delay| delay.min(MAX_DELAY));
+                let bytes = match response.bytes().await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        last_error = Some(ModError::Network {
+                            provider: self.provider.label(),
+                            message: error.to_string(),
+                        });
+                        if attempt < ATTEMPTS {
+                            tokio::time::sleep(backoff(attempt)).await;
+                            continue;
+                        }
+                        break;
+                    }
+                };
 
-            if let Some(length) = response.content_length() {
-                if length > MAX_BODY_BYTES as u64 {
-                    return Err(ModError::Provider {
-                        provider: self.provider.label(),
-                        message: format!("Antwort von {path} ist zu groß ({length} Byte)."),
-                    });
+                // Nur ein Key-Fehler rechtfertigt den nächsten Key; ein 403 aus
+                // einem anderen Grund (etwa ein gesperrter Download) behält seine
+                // Bedeutung. Der letzte Key wird nicht weitergereicht, seine
+                // Antwort geht als klarer Key-Fehler an den Aufrufer.
+                let rejected = is_rejected_key(status, &bytes);
+                if rejected && key_index + 1 < keys.len() {
+                    continue 'keys;
                 }
-            }
 
-            let bytes = match response.bytes().await {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    last_error = Some(ModError::Network {
-                        provider: self.provider.label(),
-                        message: error.to_string(),
-                    });
+                if status == 429 || (500..600).contains(&status) {
                     if attempt < ATTEMPTS {
-                        tokio::time::sleep(backoff(attempt)).await;
+                        let delay = retry_after.unwrap_or_else(|| backoff(attempt));
+                        tokio::time::sleep(delay).await;
                         continue;
                     }
-                    break;
+                    if status == 429 {
+                        return Err(ModError::RateLimited {
+                            provider: self.provider.label(),
+                        });
+                    }
                 }
-            };
 
-            if status == 429 || (500..600).contains(&status) {
-                if attempt < ATTEMPTS {
-                    let delay = retry_after.unwrap_or_else(|| backoff(attempt));
-                    tokio::time::sleep(delay).await;
-                    continue;
+                // Nur einen akzeptierten Key merken: sonst startete die
+                // nächste Anfrage wieder mit dem abgelehnten.
+                if let (false, Some(key)) = (rejected, key) {
+                    if let Ok(mut slot) = self.preferred_key.lock() {
+                        *slot = Some((*key).to_string());
+                    }
                 }
-                if status == 429 {
-                    return Err(ModError::RateLimited {
-                        provider: self.provider.label(),
-                    });
-                }
+                return Ok((status, bytes.to_vec()));
             }
 
-            return Ok((status, bytes.to_vec()));
+            if let Some(error) = last_error {
+                return Err(error);
+            }
         }
 
-        Err(last_error.unwrap_or_else(|| ModError::Network {
+        Err(ModError::Network {
             provider: self.provider.label(),
             message: "Anfrage ohne Antwort abgebrochen".to_string(),
-        }))
+        })
     }
+}
+
+/// CurseForge nennt einen abgelehnten Key im Text ("API Key missing or
+/// invalid"). Nur dann lohnt der nächste Key; ein 403 wegen einer gesperrten
+/// Datei hat einen anderen Text und darf keinen Key-Wechsel auslösen.
+fn is_rejected_key(status: u16, body: &[u8]) -> bool {
+    if status != 401 && status != 403 {
+        return false;
+    }
+    if status == 401 {
+        return true;
+    }
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    text.contains("api key") || text.contains("api-key") || text.contains("api_key")
 }
 
 fn backoff(attempt: u32) -> Duration {

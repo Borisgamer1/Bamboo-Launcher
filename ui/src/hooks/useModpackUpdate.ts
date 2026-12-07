@@ -371,6 +371,7 @@ export function useModpackUpdate({
             })
             if (!pick.version || !pick.file) continue
 
+            const originalMod = currentMods.find(m => m.projectId === projectId)
             const dlResult = await window.electronAPI?.mods.download?.({
               folderName,
               profileName: inst.name,
@@ -378,10 +379,19 @@ export function useModpackUpdate({
               downloadUrl: pick.file.url,
               filename: pick.file.filename,
               itemType: 'mods',
+              // Without the project id and source the ledger had no record for
+              // a carried-over mod, so after a restart it looked missing and
+              // the next pack update downloaded it again.
+              projectId,
+              source: 'modrinth',
+              projectVersionId: pick.version.versionId,
+              versionNumber: pick.version.versionNumber,
+              title: originalMod?.name,
+              ...(originalMod?.slug ? { slug: originalMod.slug } : {}),
+              ...(originalMod?.iconUrl ? { iconUrl: originalMod.iconUrl } : {}),
             })
 
             if (dlResult?.success) {
-              const originalMod = currentMods.find(m => m.projectId === projectId)
               newContent.push({
                 id: originalMod?.id || projectId || '',
                 name: originalMod?.name || projectId || '',

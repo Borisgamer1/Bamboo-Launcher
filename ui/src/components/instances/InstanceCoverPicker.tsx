@@ -19,8 +19,28 @@ interface InstanceCoverPickerProps {
 
 type CoverTab = "templates" | "uploaded";
 
+/**
+ * Die Kachel bekommt ihre Höhe aus einem 16:9-Abstandshalter, nicht aus
+ * `aspect-ratio`. Ältere WebKit-Versionen (der macOS-Launcher) berechnen die
+ * Höhe eines Grid-Elements mit `aspect-ratio` nicht zuverlässig: die Kacheln
+ * fielen auf null zusammen und die Bilder lagen übereinander. Der Abstandshalter
+ * funktioniert in jeder WebView.
+ */
 const tileBase =
-  "group relative aspect-video overflow-hidden rounded-lg border bg-root/40 transition-[border-color,box-shadow,transform] duration-[var(--t-quick)] ease-[var(--ease-out)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50";
+  "group relative block w-full overflow-hidden rounded-lg border bg-root/40 transition-[border-color,box-shadow,transform] duration-[var(--t-quick)] ease-[var(--ease-out)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50";
+
+const ratioSpacer = <span aria-hidden="true" className="block pb-[56.25%]" />;
+
+const coverImage =
+  "absolute inset-0 h-full w-full object-cover transition-transform duration-[var(--t-out)] ease-[var(--ease-out)]";
+
+const selectedBadge = (
+  <span className="absolute inset-0 bg-accent/15 flex items-center justify-center">
+    <span className="w-5 h-5 rounded-full bg-accent text-accent-contrast flex items-center justify-center shadow-lg">
+      <Check className="w-3 h-3 stroke-[3]" />
+    </span>
+  </span>
+);
 
 /**
  * Cover selection used by instance creation: a labeled grid of bundled
@@ -103,16 +123,19 @@ export const InstanceCoverPicker: React.FC<InstanceCoverPickerProps> = ({ value,
       </div>
 
       {tab === "templates" ? (
-        <div className="grid grid-cols-3 gap-2 max-h-56 overflow-y-auto custom-scrollbar pr-1">
+        <div className="grid grid-cols-2 gap-2 max-h-[19rem] overflow-y-auto custom-scrollbar pr-1">
           <button
             type="button"
             onClick={() => onChange("")}
             title={t.instanceCoverNone}
             aria-label={t.instanceCoverNone}
-            className={`${tileClass(value === "")} flex flex-col items-center justify-center gap-1 text-ink-tertiary hover:text-ink-secondary`}
+            className={`${tileClass(value === "")} text-ink-tertiary hover:text-ink-secondary`}
           >
-            <ImageOff className="w-4 h-4" />
-            <span className="text-micro font-medium">{t.instanceCoverNone}</span>
+            {ratioSpacer}
+            <span className="absolute inset-0 flex flex-col items-center justify-center gap-1">
+              <ImageOff className="w-4 h-4" />
+              <span className="text-micro font-medium">{t.instanceCoverNone}</span>
+            </span>
             {value === "" && <Check className="absolute right-1.5 top-1.5 w-3.5 h-3.5 text-accent" />}
           </button>
           {INSTANCE_COVER_IDS.map((id) => {
@@ -127,22 +150,15 @@ export const InstanceCoverPicker: React.FC<InstanceCoverPickerProps> = ({ value,
                 aria-pressed={selected}
                 className={tileClass(selected)}
               >
+                {ratioSpacer}
                 <img
                   src={instanceCoverSrc(id)}
                   alt=""
                   loading="lazy"
                   decoding="async"
-                  className={`h-full w-full object-cover transition-transform duration-[var(--t-out)] ease-[var(--ease-out)] ${
-                    selected ? "" : "group-hover:scale-[1.04]"
-                  }`}
+                  className={`${coverImage} ${selected ? "" : "group-hover:scale-[1.04]"}`}
                 />
-                {selected && (
-                  <span className="absolute inset-0 bg-accent/15 flex items-center justify-center">
-                    <span className="w-5 h-5 rounded-full bg-accent text-accent-contrast flex items-center justify-center shadow-lg">
-                      <Check className="w-3 h-3 stroke-[3]" />
-                    </span>
-                  </span>
-                )}
+                {selected && selectedBadge}
               </button>
             );
           })}
@@ -168,7 +184,7 @@ export const InstanceCoverPicker: React.FC<InstanceCoverPickerProps> = ({ value,
           )}
           {uploadError && <p className="text-micro text-warning">{uploadError}</p>}
           {uploaded.length > 0 ? (
-            <div className="grid grid-cols-3 gap-2 max-h-56 overflow-y-auto custom-scrollbar pr-1">
+            <div className="grid grid-cols-2 gap-2 max-h-[19rem] overflow-y-auto custom-scrollbar pr-1">
               {uploaded.map((cover) => {
                 const selected = value === cover.dataUrl;
                 return (
@@ -179,22 +195,15 @@ export const InstanceCoverPicker: React.FC<InstanceCoverPickerProps> = ({ value,
                     aria-pressed={selected}
                     className={tileClass(selected)}
                   >
+                    {ratioSpacer}
                     <img
                       src={cover.dataUrl}
                       alt=""
                       loading="lazy"
                       decoding="async"
-                      className={`h-full w-full object-cover transition-transform duration-[var(--t-out)] ease-[var(--ease-out)] ${
-                        selected ? "" : "group-hover:scale-[1.04]"
-                      }`}
+                      className={`${coverImage} ${selected ? "" : "group-hover:scale-[1.04]"}`}
                     />
-                    {selected && (
-                      <span className="absolute inset-0 bg-accent/15 flex items-center justify-center">
-                        <span className="w-5 h-5 rounded-full bg-accent text-accent-contrast flex items-center justify-center shadow-lg">
-                          <Check className="w-3 h-3 stroke-[3]" />
-                        </span>
-                      </span>
-                    )}
+                    {selected && selectedBadge}
                   </button>
                 );
               })}

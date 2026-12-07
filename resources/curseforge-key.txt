@@ -1,1 +1,5 @@
-$2a$10$0VgUywotpkJ3plw/0sUSBeKvVmRFc1fxxNv7u3E4wTh3IG6kTEEEu
+# CurseForge-API-Keys, eine Zeile pro Key. Der Client versucht sie in dieser
+# Reihenfolge: lehnt die API einen Key ab (etwa nur für einen Endpunkt), nimmt
+# er den nächsten. Der zuletzt akzeptierte Key wird für die restlichen
+# Anfragen zuerst versucht. Weitere Keys einfach als Zeile ergänzen.
+$2a$10$L6nA2LfLw4aJQKun.xN9Y.3XZxdNm3Z2z8S.h.N2RWXlUY6NxQZ1W

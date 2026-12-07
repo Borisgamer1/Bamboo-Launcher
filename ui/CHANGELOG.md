@@ -7,6 +7,24 @@ version, so every release needs a block here in **both** languages.
 Group headings are fixed: `Neu` / `Besser` / `Behoben` / `Entfernt` for German,
 `New` / `Better` / `Fixed` / `Removed` for English.
 
+## 0.2.12 - 2026-12-07
+
+### Behoben
+
+- **Das Fenster lässt sich auf dem Mac wieder verschieben:** Die obere Leiste war als Ziehfläche markiert, aber Tauri verweigerte den Befehl, weil die Berechtigung `core:window:allow-start-dragging` fehlte. Unter Windows fiel das nicht auf, weil dessen WebView die Chromium-Ziehfläche ohnehin versteht. Jetzt zieht das Fenster auf dem Mac an der oberen Leiste; Doppelklick maximiert.
+- **Keine Schlüsselbund-Dialoge mehr auf dem Mac:** macOS fragt bei jedem Zugriff auf den Schlüsselbund nach der Erlaubnis, solange der Launcher nicht signiert ist – der Dialog kam bei jedem Start wieder. Der Launcher fasst den Schlüsselbund dort nicht mehr an: Die Sitzung liegt in `session.json` im Launcher-Ordner und ist nur für den angemeldeten Benutzer lesbar (`0600`). Beim ersten Start nach dem Update ist eine neue Anmeldung nötig, danach bleibt das Konto dauerhaft gespeichert.
+- **CurseForge-Downloads funktionieren wieder:** Der CDN verlangt seit Juli 2026 den API-Key auch beim Datei-Download. Der Launcher hängt ihn jetzt an Anfragen an `*.forgecdn.net` und baut den Download-Link aus der Datei-ID, wenn die API keinen liefert. Die falsche Meldung „Third-Party-Downloads verboten“ ist weg; lehnt die API einen Key ab, probiert der Launcher den nächsten.
+- **Cover-Bilder bei „Instanz erstellen“ stapeln sich nicht mehr:** Die Vorschaukacheln waren absolut positioniert, ohne dass ein Container ihre Höhe vorgab. Sie stehen jetzt als 16:9-Kacheln in zwei Spalten.
+- **Die Filter im Mod-Browser überlappen nicht mehr:** Kategorie-Liste und die Selects für Version und Einträge pro Seite hatten keine gemeinsame Höhenaufteilung; die Dropdowns lagen über dem Kategorie-Block. Auf niedrigen Fenstern scrollt die Kategorie-Liste jetzt für sich.
+
+### Fixed
+
+- **The launcher window can be moved on macOS again:** The top bar was marked as a drag region, but Tauri rejected the command because the `core:window:allow-start-dragging` capability was missing. It only worked on Windows because that WebView understands Chromium's drag region anyway. The window now moves by the top bar on macOS; a double click maximizes it.
+- **No more macOS Keychain dialogs:** macOS asks for permission on every Keychain access while the launcher is unsigned, and the dialog returned on every start. The launcher no longer touches the Keychain there: the session lives in `session.json` in the launcher folder and is readable only by the signed-in user (`0600`). One new sign-in is needed after this update; after that the account stays saved.
+- **CurseForge downloads work again:** since July 2026 the CDN also requires the API key for file downloads. The launcher now sends it with requests to `*.forgecdn.net` and builds the download link from the file ID when the API returns none. The bogus “third-party downloads are blocked” message is gone; when the API rejects a key, the launcher tries the next one.
+- **Cover images in “Create instance” no longer stack:** The preview tiles were absolutely positioned without a container giving them height. They are now 16:9 tiles in two columns.
+- **The mod-browser filters no longer overlap:** The category list and the version/page-size selects had no shared height split; the dropdowns covered the category block. In short windows the category list now scrolls on its own.
+
 ## 0.2.11 - 2026-12-03
 
 ### Behoben

@@ -1,5 +1,7 @@
+use crate::download::sha1_hex;
 use crate::error::{LauncherError, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -158,14 +160,59 @@ pub fn content_root(instance_dir: &Path) -> Option<PathBuf> {
 /// Wo die Cosmiq-Mod die lokalen Cosmetic-Pakete einer Instanz liest.
 const COSMETICS_DIR: [&str; 2] = ["bamboo", "cosmetics"];
 const COSMETIC_SUFFIX: &str = "cosmiq";
+/// Merkt, welche Paketkopien der Launcher geschrieben hat. Nur solche werden
+/// bei einer neuen Bibliotheksfassung ersetzt; selbst gebaute oder bearbeitete
+/// Pakete bleiben liegen.
+const COSMETIC_MANIFEST: &str = ".bamboo-mirror.json";
 
 /// Was ein Abgleich der Kontobibliothek mit den Instanzen bewirkt hat.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CosmeticMirrorReport {
     /// Neu kopierte Pakete.
     pub added: usize,
+    /// Durch eine neuere Fassung aus der Bibliothek ersetzt.
+    pub updated: usize,
     /// Entfernte Kopien (ausgeschlossene Instanz oder gelöschtes Paket).
     pub removed: usize,
+    /// Eigene oder bearbeitete Kopien, die unangetastet blieben.
+    pub kept: usize,
+    /// Kopien, die nicht geschrieben werden konnten (z. B. gesperrt).
+    pub failed: usize,
+}
+
+/// Welche Kopien der Launcher geschrieben hat, mit SHA-1 ihres Inhalts.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct CosmeticManifest {
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+}
+
+impl CosmeticManifest {
+    fn load(dir: &Path) -> Self {
+        std::fs::read_to_string(dir.join(COSMETIC_MANIFEST))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, dir: &Path) {
+        let path = dir.join(COSMETIC_MANIFEST);
+        if self.files.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        let Ok(text) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        let temp = dir.join(format!("{COSMETIC_MANIFEST}.tmp"));
+        if std::fs::write(&temp, text).is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return;
+        }
+        if std::fs::rename(&temp, &path).is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
 }
 
 /// Alle `.cosmiq`-Pakete der Bibliothek als (Dateiname, Pfad).
@@ -216,29 +263,75 @@ fn cosmetics_dir_of(instance: &Instance) -> PathBuf {
 /// Verteilt die Cosmetic-Pakete der Kontobibliothek in die Instanzen.
 ///
 /// Die Mod liest `<instanz>/bamboo/cosmetics`; installiert wird also nur eine
-/// Kopie pro Instanz. Ausgeschlossene Instanzen bekommen nichts Neues und
-/// verlieren nur Kopien, die noch exakt der Bibliothek entsprechen – ein von
-/// Hand geändertes Paket bleibt liegen.
+/// Kopie pro Instanz. Eine neuere Fassung aus der Bibliothek ersetzt die alte
+/// Kopie, damit ein erneut installiertes Paket auch im Spiel ankommt.
+/// Ausgeschlossene Instanzen bekommen nichts Neues und verlieren nur Kopien,
+/// die noch exakt der Bibliothek entsprechen – ein von Hand geändertes Paket
+/// bleibt dort liegen.
 pub fn mirror_cosmetic_packages(
     instances: &[Instance],
     library: &Path,
     excluded: &[String],
 ) -> CosmeticMirrorReport {
+    mirror_cosmetic_packages_matching(instances, library, excluded, None)
+}
+
+/// Verteilt nur ein Paket. Die Rückmeldung zählt ausschließlich dessen Kopien,
+/// damit ein Installieren melden kann, ob genau diese Datei angekommen ist.
+pub fn mirror_cosmetic_package(
+    instances: &[Instance],
+    library: &Path,
+    excluded: &[String],
+    file_name: &str,
+) -> CosmeticMirrorReport {
+    mirror_cosmetic_packages_matching(instances, library, excluded, Some(file_name))
+}
+
+fn mirror_cosmetic_packages_matching(
+    instances: &[Instance],
+    library: &Path,
+    excluded: &[String],
+    only: Option<&str>,
+) -> CosmeticMirrorReport {
     let mut report = CosmeticMirrorReport::default();
-    let packages = cosmetic_packages(library);
+    let mut packages = cosmetic_packages(library);
+    if let Some(only) = only {
+        packages.retain(|(file, _)| file == only);
+    }
 
     for instance in instances {
         let target = cosmetics_dir_of(instance);
         let excluded_here = excluded
             .iter()
             .any(|name| name.trim().eq_ignore_ascii_case(instance.name.trim()));
+        let mut manifest = CosmeticManifest::load(&target);
+        let mut manifest_changed = false;
 
         if excluded_here {
             for (file, source) in &packages {
                 let copy = target.join(file);
-                if same_contents(source, &copy) && std::fs::remove_file(&copy).is_ok() {
+                let owned = std::fs::read(&copy).ok().is_some_and(|bytes| {
+                    manifest
+                        .files
+                        .get(file)
+                        .is_some_and(|known| *known == sha1_hex(&bytes))
+                });
+                // Auch eine ältere Launcher-Kopie muss weichen, wenn die
+                // Bibliothek inzwischen weiter ist. Eine selbst bearbeitete
+                // Datei bleibt liegen und wird Nutzerbesitz.
+                let removed_copy =
+                    (owned || same_contents(source, &copy)) && std::fs::remove_file(&copy).is_ok();
+                if removed_copy {
                     report.removed += 1;
                 }
+                if !owned || removed_copy {
+                    if manifest.files.remove(file).is_some() {
+                        manifest_changed = true;
+                    }
+                }
+            }
+            if manifest_changed {
+                manifest.save(&target);
             }
             continue;
         }
@@ -247,13 +340,54 @@ pub fn mirror_cosmetic_packages(
             continue;
         }
         for (file, source) in &packages {
-            let copy = target.join(file);
-            if copy.exists() {
+            let Ok(source_bytes) = std::fs::read(source) else {
+                report.failed += 1;
                 continue;
+            };
+            let source_hash = sha1_hex(&source_bytes);
+            let copy = target.join(file);
+            match std::fs::read(&copy) {
+                // Schon aktuell. Eine Kopie, die exakt der Bibliothek
+                // entspricht, darf später als Launcher-Kopie gelten.
+                Ok(bytes) if bytes == source_bytes => {
+                    if manifest.files.get(file) != Some(&source_hash) {
+                        manifest.files.insert(file.clone(), source_hash);
+                        manifest_changed = true;
+                    }
+                }
+                Ok(bytes) => {
+                    let ours = manifest
+                        .files
+                        .get(file)
+                        .is_some_and(|known| *known == sha1_hex(&bytes));
+                    if !ours {
+                        report.kept += 1;
+                        continue;
+                    }
+                    // Die Bibliothek ist die Quelle: eine neuere Fassung
+                    // ersetzt die alte Kopie. Ohne das bliebe im Spiel für
+                    // immer das Paket vom ersten Verteilen.
+                    if std::fs::write(&copy, &source_bytes).is_ok() {
+                        manifest.files.insert(file.clone(), source_hash);
+                        manifest_changed = true;
+                        report.updated += 1;
+                    } else {
+                        report.failed += 1;
+                    }
+                }
+                Err(_) => {
+                    if std::fs::write(&copy, &source_bytes).is_ok() {
+                        manifest.files.insert(file.clone(), source_hash);
+                        manifest_changed = true;
+                        report.added += 1;
+                    } else {
+                        report.failed += 1;
+                    }
+                }
             }
-            if std::fs::copy(source, &copy).is_ok() {
-                report.added += 1;
-            }
+        }
+        if manifest_changed {
+            manifest.save(&target);
         }
     }
 
@@ -265,11 +399,29 @@ pub fn mirror_cosmetic_packages(
 pub fn forget_cosmetic_package(instances: &[Instance], file_name: &str, content: &[u8]) -> usize {
     let mut removed = 0;
     for instance in instances {
-        let copy = cosmetics_dir_of(instance).join(file_name);
-        if std::fs::read(&copy).ok().as_deref() == Some(content)
-            && std::fs::remove_file(&copy).is_ok()
-        {
+        let target = cosmetics_dir_of(instance);
+        let copy = target.join(file_name);
+        let bytes = std::fs::read(&copy).ok();
+        let mut manifest = CosmeticManifest::load(&target);
+        let owned = bytes.as_ref().is_some_and(|bytes| {
+            manifest
+                .files
+                .get(file_name)
+                .is_some_and(|known| *known == sha1_hex(bytes))
+        });
+        let same = bytes.as_deref() == Some(content);
+        if (owned || same) && std::fs::remove_file(&copy).is_ok() {
             removed += 1;
+            if manifest.files.remove(file_name).is_some() {
+                manifest.save(&target);
+            }
+        } else if !owned {
+            // Keine Launcher-Kopie (mehr): Besitzanspruch fallen lassen. Eine
+            // gesperrte Launcher-Kopie behält ihren Eintrag für den nächsten
+            // Versuch.
+            if manifest.files.remove(file_name).is_some() {
+                manifest.save(&target);
+            }
         }
     }
     removed
@@ -1215,13 +1367,9 @@ mod tests {
         std::fs::write(own.join("bird-cape.cosmiq"), b"eigene version").unwrap();
 
         let instances = manager.list().unwrap();
-        let report = mirror_cosmetic_packages(
-            &instances,
-            &library,
-            &["vanilla".to_string(), "eigene".to_string()],
-        );
-        assert_eq!(report.added, 1);
-        assert_eq!(report.removed, 0);
+        let excluded = ["vanilla".to_string(), "eigene".to_string()];
+        let report = mirror_cosmetic_packages(&instances, &library, &excluded);
+        assert_eq!((report.added, report.updated, report.removed), (1, 0, 0));
         assert!(root
             .join("Furry")
             .join("bamboo")
@@ -1238,19 +1386,37 @@ mod tests {
             b"eigene version"
         );
 
-        // Zweiter Lauf kopiert nichts doppelt.
+        // Derselbe Stand kopiert nichts doppelt und lässt eigene Pakete liegen.
+        let report = mirror_cosmetic_packages(&manager.list().unwrap(), &library, &excluded);
+        assert_eq!((report.added, report.updated, report.removed), (0, 0, 0));
         assert_eq!(
-            mirror_cosmetic_packages(&manager.list().unwrap(), &library, &[]).added,
-            1
+            std::fs::read(own.join("bird-cape.cosmiq")).unwrap(),
+            b"eigene version"
+        );
+
+        // Eine neue Fassung in der Bibliothek ersetzt die alte Instanzkopie –
+        // sonst bliebe im Spiel für immer das Paket vom ersten Verteilen.
+        std::fs::write(library.join("bird-cape.cosmiq"), b"paket v2").unwrap();
+        let report = mirror_cosmetic_packages(&manager.list().unwrap(), &library, &excluded);
+        assert_eq!((report.added, report.updated, report.removed), (0, 1, 0));
+        assert_eq!(
+            std::fs::read(
+                root.join("Furry")
+                    .join("bamboo")
+                    .join("cosmetics")
+                    .join("bird-cape.cosmiq")
+            )
+            .unwrap(),
+            b"paket v2"
         );
 
         // Ausschluss entfernt nur die unveränderte Kopie.
         let report = mirror_cosmetic_packages(
             &manager.list().unwrap(),
             &library,
-            &["Furry".to_string(), "Eigene".to_string()],
+            &["Furry".to_string(), "Vanilla".to_string(), "Eigene".to_string()],
         );
-        assert_eq!(report.removed, 1);
+        assert_eq!((report.added, report.updated, report.removed), (0, 0, 1));
         assert!(!root
             .join("Furry")
             .join("bamboo")
@@ -1264,12 +1430,124 @@ mod tests {
 
         // Ein gelöschtes Paket verschwindet aus allen Instanzen, die unsere Kopie haben.
         assert_eq!(
+            mirror_cosmetic_packages(&manager.list().unwrap(), &library, &["Eigene".to_string()])
+                .added,
+            2
+        );
+        assert_eq!(
+            forget_cosmetic_package(&manager.list().unwrap(), "bird-cape.cosmiq", b"paket v2"),
+            2
+        );
+        assert_eq!(
+            std::fs::read(own.join("bird-cape.cosmiq")).unwrap(),
+            b"eigene version"
+        );
+
+        std::fs::remove_dir_all(&library).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_package_removes_an_older_managed_copy_too() {
+        let root = temp_root();
+        let manager = InstanceManager::new(&root);
+        manager.create("Pack", None).unwrap();
+        let library = temp_root();
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(library.join("hat.cosmiq"), b"v1").unwrap();
+        mirror_cosmetic_packages(&manager.list().unwrap(), &library, &[]);
+
+        // Die Bibliothek ist weiter, die Instanz hängt noch auf v1 (etwa weil
+        // das Spiel die Datei beim letzten Verteilen gesperrt hatte).
+        std::fs::write(library.join("hat.cosmiq"), b"v2").unwrap();
+        assert_eq!(
+            forget_cosmetic_package(&manager.list().unwrap(), "hat.cosmiq", b"v2"),
+            1
+        );
+        assert!(!root
+            .join("Pack")
+            .join("bamboo")
+            .join("cosmetics")
+            .join("hat.cosmiq")
+            .exists());
+
+        std::fs::remove_dir_all(&library).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn excluding_an_instance_removes_even_an_older_managed_copy() {
+        let root = temp_root();
+        let manager = InstanceManager::new(&root);
+        manager.create("Pack", None).unwrap();
+        let library = temp_root();
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(library.join("hat.cosmiq"), b"v1").unwrap();
+        assert_eq!(
             mirror_cosmetic_packages(&manager.list().unwrap(), &library, &[]).added,
             1
         );
+
+        // Die Bibliothek ist weiter, die Instanz wird aber vor dem nächsten
+        // Verteilen ausgeschlossen: die alte Launcher-Kopie muss trotzdem weg.
+        std::fs::write(library.join("hat.cosmiq"), b"v2").unwrap();
+        let report = mirror_cosmetic_packages(
+            &manager.list().unwrap(),
+            &library,
+            &["Pack".to_string()],
+        );
         assert_eq!(
-            forget_cosmetic_package(&manager.list().unwrap(), "bird-cape.cosmiq", b"paket"),
-            2
+            (report.added, report.updated, report.removed, report.kept),
+            (0, 0, 1, 0)
+        );
+        assert!(!root
+            .join("Pack")
+            .join("bamboo")
+            .join("cosmetics")
+            .join("hat.cosmiq")
+            .exists());
+
+        std::fs::remove_dir_all(&library).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_hand_edited_copy_survives_an_update() {
+        let root = temp_root();
+        let manager = InstanceManager::new(&root);
+        manager.create("Manual", None).unwrap();
+        let library = temp_root();
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(library.join("hat.cosmiq"), b"v1").unwrap();
+
+        let report = mirror_cosmetic_packages(&manager.list().unwrap(), &library, &[]);
+        assert_eq!(
+            (report.added, report.updated, report.kept, report.failed),
+            (1, 0, 0, 0)
+        );
+        let copy = root
+            .join("Manual")
+            .join("bamboo")
+            .join("cosmetics")
+            .join("hat.cosmiq");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"v1");
+
+        // Der Nutzer baut die Kopie in der Instanz um.
+        std::fs::write(&copy, b"eigene version").unwrap();
+        std::fs::write(library.join("hat.cosmiq"), b"v2").unwrap();
+        let report = mirror_cosmetic_packages(&manager.list().unwrap(), &library, &[]);
+        assert_eq!(
+            (report.added, report.updated, report.kept, report.failed),
+            (0, 0, 1, 0)
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), b"eigene version");
+
+        // Eine frische Instanz bekommt die neue Fassung.
+        manager.create("Fresh", None).unwrap();
+        let report = mirror_cosmetic_packages(&manager.list().unwrap(), &library, &[]);
+        assert_eq!(
+            (report.added, report.updated, report.kept, report.failed),
+            (1, 0, 1, 0)
         );
 
         std::fs::remove_dir_all(&library).unwrap();

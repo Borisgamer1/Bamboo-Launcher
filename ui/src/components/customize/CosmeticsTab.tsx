@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
 import {
   Backpack,
@@ -149,6 +149,9 @@ export const CosmeticsTab: React.FC<CosmeticsTabProps> = ({
   const [installed, setInstalled] = useState<InstalledCosmetic[]>([])
   const [shop, setShop] = useState<ShopCatalog | null>(null)
   const [shopError, setShopError] = useState<string | null>(null)
+  const [shopRefreshing, setShopRefreshing] = useState(false)
+  const shopInFlight = useRef(false)
+  const lastShopTry = useRef(0)
   const [selection, setSelection] = useState<Selection | null>(null)
   const [previewState, setPreviewState] = useState<{
     key: string
@@ -197,22 +200,30 @@ export const CosmeticsTab: React.FC<CosmeticsTabProps> = ({
     }
   }, [api, applyList])
 
+  const loadShop = useCallback(
+    async (showSpinner = false) => {
+      if (!api || shopInFlight.current) return
+      shopInFlight.current = true
+      lastShopTry.current = Date.now()
+      if (showSpinner) setShopRefreshing(true)
+      try {
+        const catalog = await api.shop()
+        setShop(catalog ?? { items: [], source: 'local' })
+        setShopError(null)
+      } catch (cause) {
+        setShopError(cause instanceof Error ? cause.message : String(cause))
+      } finally {
+        shopInFlight.current = false
+        if (showSpinner) setShopRefreshing(false)
+      }
+    },
+    [api],
+  )
+
   // Loaded up front: the shop artwork is also what makes the library scannable.
   useEffect(() => {
-    if (!api) return
-    let cancelled = false
-    api
-      .shop()
-      .then((catalog) => {
-        if (!cancelled) setShop(catalog ?? { items: [], source: 'local' })
-      })
-      .catch((cause) => {
-        if (!cancelled) setShopError(cause instanceof Error ? cause.message : String(cause))
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [api])
+    void loadShop()
+  }, [loadShop])
 
   // Ohne diese Sicht ist nicht zu erkennen, ob die Pakete im Spiel ankommen:
   // Bibliothek und Instanzordner sagen nichts über die Mod.
@@ -346,14 +357,32 @@ export const CosmeticsTab: React.FC<CosmeticsTabProps> = ({
     setBusy(`install:${item.id}`)
     setError(null)
     try {
-      const list = await api.install({ id: item.id })
-      const next = list ?? []
+      const result = await api.install({ id: item.id })
+      const next = result?.items ?? []
       setInstalled(next)
       const file = next.find((entry) => entry.name.toLowerCase() === item.name.toLowerCase())?.file
+      const wasInstalled = installedNames.has(item.name.toLowerCase())
       addToast({
         type: 'success',
-        message: de ? `${item.name} installiert.` : `${item.name} installed.`,
+        message: de
+          ? `${item.name} ${wasInstalled ? 'aktualisiert' : 'installiert'}.`
+          : `${item.name} ${wasInstalled ? 'updated' : 'installed'}.`,
       })
+      if (result?.mirror.failed) {
+        addToast({
+          type: 'error',
+          message: de
+            ? `${result.mirror.failed} Kopie(n) in Instanzen konnten nicht ersetzt werden. Schließe das Spiel und installiere erneut.`
+            : `${result.mirror.failed} instance ${result.mirror.failed === 1 ? 'copy' : 'copies'} could not be replaced. Close the game and install again.`,
+        })
+      } else if (result?.mirror.kept) {
+        addToast({
+          type: 'error',
+          message: de
+            ? `${result.mirror.kept} selbst geänderte Kopie(n) bleiben erhalten.`
+            : `${result.mirror.kept} hand-edited ${result.mirror.kept === 1 ? 'copy stays' : 'copies stay'} unchanged.`,
+        })
+      }
       if (file) setSelection({ kind: 'installed', file })
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
@@ -388,14 +417,28 @@ export const CosmeticsTab: React.FC<CosmeticsTabProps> = ({
     try {
       await onRefresh?.()
       applyList((await api.list()) ?? [])
-      setShop((await api.shop()) ?? { items: [], source: 'local' })
-      setShopError(null)
+      await loadShop()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setBusy(null)
     }
   }
+
+  // Ein alter Katalog darf nicht für immer stehen bleiben: beim Öffnen des
+  // Shops wird nachgeladen, wenn der letzte Versuch eine Weile her ist.
+  const openShop = () => {
+    setMode('shop')
+    if (!api || busy || shopInFlight.current) return
+    // Auch ein erfolgreicher Katalog wird irgendwann alt: nach einer Minute
+    // wird beim Öffnen erneut geladen, damit neue Pakete ohne Neustart da sind.
+    // Nach einem Fehlschlag darf der nächste Versuch deutlich früher kommen.
+    const cooldown = shop?.error || shopError ? 5_000 : 60_000
+    if (Date.now() - lastShopTry.current < cooldown) return
+    void loadShop(true)
+  }
+
+  const shopProblem = shop?.error ?? shopError
 
   if (!api) {
     return (
@@ -478,8 +521,8 @@ export const CosmeticsTab: React.FC<CosmeticsTabProps> = ({
                         )}
                         {installedNames.has(shopItem.name.toLowerCase())
                           ? de
-                            ? 'Erneut installieren'
-                            : 'Install again'
+                            ? 'Aktualisieren'
+                            : 'Update'
                           : de
                             ? 'Installieren'
                             : 'Install'}
@@ -595,7 +638,7 @@ export const CosmeticsTab: React.FC<CosmeticsTabProps> = ({
                   type="button"
                   role="tab"
                   aria-selected={mode === entry.id}
-                  onClick={() => setMode(entry.id)}
+                  onClick={() => (entry.id === 'shop' ? openShop() : setMode(entry.id))}
                   className={`inline-flex h-8 items-center gap-1.5 rounded-[8px] px-2.5 text-small transition-colors duration-[var(--t-quick)] ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
                     mode === entry.id
                       ? 'text-ink'
@@ -621,12 +664,12 @@ export const CosmeticsTab: React.FC<CosmeticsTabProps> = ({
                 type="button"
                 className={QUIET}
                 onClick={() => void refresh()}
-                disabled={busy !== null}
+                disabled={busy !== null || shopRefreshing}
                 aria-label={de ? 'Neu laden' : 'Refresh'}
                 title={de ? 'Neu laden' : 'Refresh'}
               >
                 <RefreshCw
-                  className={`h-3.5 w-3.5 ${busy === 'refresh' ? 'animate-spin' : ''}`}
+                  className={`h-3.5 w-3.5 ${busy === 'refresh' || shopRefreshing ? 'animate-spin' : ''}`}
                   aria-hidden
                 />
               </button>
@@ -636,6 +679,22 @@ export const CosmeticsTab: React.FC<CosmeticsTabProps> = ({
           {error ? (
             <p role="alert" className="m-0 border-b border-hairline px-4 py-2 text-micro text-danger">
               {error}
+            </p>
+          ) : null}
+
+          {shopProblem ? (
+            <p
+              role="status"
+              title={shopProblem}
+              className="m-0 border-b border-hairline px-4 py-2 text-micro leading-5 text-ink-tertiary"
+            >
+              {shop?.source === 'cache'
+                ? de
+                  ? 'GitHub ist gerade nicht erreichbar – angezeigt wird der zuletzt gespeicherte Katalog.'
+                  : 'GitHub is unreachable right now – showing the last saved catalog.'
+                : de
+                  ? 'GitHub ist gerade nicht erreichbar – angezeigt wird der Katalog aus dem Launcher.'
+                  : 'GitHub is unreachable right now – showing the launcher catalog.'}
             </p>
           ) : null}
 
@@ -652,7 +711,7 @@ export const CosmeticsTab: React.FC<CosmeticsTabProps> = ({
                       ? 'Im Shop findest du Pakete, die direkt im Spiel auswählbar sind.'
                       : 'The shop has packages you can pick in game.'}
                   </p>
-                  <button type="button" className={`${PRIMARY} mt-5`} onClick={() => setMode('shop')}>
+                  <button type="button" className={`${PRIMARY} mt-5`} onClick={openShop}>
                     <Store className="h-3.5 w-3.5" aria-hidden />
                     {de ? 'Zum Shop' : 'Open shop'}
                   </button>
@@ -760,11 +819,11 @@ export const CosmeticsTab: React.FC<CosmeticsTabProps> = ({
                   {de ? 'Shop ist leer' : 'Shop is empty'}
                 </p>
                 <p className="mx-auto mt-1 max-w-[320px] text-micro leading-5 text-ink-tertiary">
-                  {shop?.error
-                    ? shop.error
-                    : de
-                      ? 'Der Katalog enthält noch keine Pakete.'
-                      : 'The catalog has no packages yet.'}
+                                      {shopProblem
+                      ? shopProblem
+                      : de
+                        ? 'Der Katalog enthält noch keine Pakete.'
+                        : 'The catalog has no packages yet.'}
                 </p>
               </div>
             )}
@@ -773,12 +832,20 @@ export const CosmeticsTab: React.FC<CosmeticsTabProps> = ({
           {mode === 'shop' && shop ? (
             <p className="m-0 border-t border-hairline px-4 py-2 text-micro text-ink-quaternary">
               {shop.source === 'remote'
-                ? de
-                  ? 'Katalog von GitHub'
-                  : 'Catalog from GitHub'
-                : de
-                  ? 'Katalog aus dem Launcher (GitHub nicht erreichbar)'
-                  : 'Catalog bundled with the launcher (GitHub unreachable)'}
+                ? shop.via === 'cdn'
+                  ? de
+                    ? 'Katalog über den CDN-Spiegel (GitHub nicht erreichbar)'
+                    : 'Catalog via CDN mirror (GitHub unreachable)'
+                  : de
+                    ? 'Katalog von GitHub'
+                    : 'Catalog from GitHub'
+                : shop.source === 'cache'
+                  ? de
+                    ? 'Zuletzt geladener Katalog (GitHub gerade nicht erreichbar)'
+                    : 'Last loaded catalog (GitHub unreachable)'
+                  : de
+                    ? 'Katalog aus dem Launcher (GitHub nicht erreichbar)'
+                    : 'Catalog bundled with the launcher (GitHub unreachable)'}
             </p>
           ) : null}
         </section>

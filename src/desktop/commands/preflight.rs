@@ -4,7 +4,6 @@
 use crate::ipc;
 use bamboo_launcher::{mods, preflight, version};
 use serde_json::{json, Value};
-use std::path::{Component, Path};
 
 #[tauri::command]
 pub async fn preflight_check(folder_name: String) -> Value {
@@ -66,32 +65,19 @@ fn check_instance(folder_name: &str) -> Value {
 #[tauri::command]
 pub fn preflight_disable(folder_name: String, files: Vec<String>) -> Value {
     let root = ipc::load_rust_settings().game_root;
-    let mods_dir = match ipc::manager(&root).instance_dir(&folder_name) {
-        Ok(dir) => dir.join("mods"),
-        Err(error) => {
-            return json!({"success": false, "error": error.to_string(), "disabled": [], "failed": []})
-        }
+    let Ok(instance_dir) = ipc::manager(&root).instance_dir(&folder_name) else {
+        return json!({"success": false, "error": "Ungültiger Instanzname.", "disabled": [], "failed": []});
     };
 
     let mut disabled = Vec::new();
     let mut failed = Vec::new();
     for file in files {
         let name = file.trim();
-        let path = Path::new(name);
-        let plain_name = matches!(path.components().next(), Some(Component::Normal(_)))
-            && path.components().count() == 1;
-        if !plain_name || name.ends_with(".disabled") {
-            failed.push(name.to_string());
-            continue;
-        }
-        let target = mods_dir.join(name);
-        if !target.is_file() {
-            failed.push(name.to_string());
-            continue;
-        }
-        let disabled_name = format!("{name}.disabled");
-        match std::fs::rename(&target, mods_dir.join(&disabled_name)) {
-            Ok(()) => disabled.push(disabled_name),
+        // Dieselbe Umbenenn-Logik wie im Inhalts-Schalter, damit auch
+        // `bamboo/identified.json` mitzieht: sonst verlören die Mods beim
+        // Vorab-Deaktivieren Name und Icon.
+        match ipc::toggle_content_file(&instance_dir, "mods", name, false) {
+            Ok(disabled_name) => disabled.push(disabled_name),
             Err(_) => failed.push(name.to_string()),
         }
     }

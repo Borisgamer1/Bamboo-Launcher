@@ -222,6 +222,14 @@ export const ContentListView = ({
     }
   };
 
+  // Recognition can finish after the first update check. This key changes
+  // when files gain a project id, which starts the check again instead of
+  // waiting for the five-minute interval.
+  const contentIdentityKey = (localInst.content || [])
+    .map(item => `${item.type}:${(item.fileName || '').toLowerCase()}:${item.projectId || ''}:${item.versionNumber || ''}`)
+    .sort()
+    .join('|')
+
   const { checkingUpdates, checkContentUpdates } = useContentUpdates({
     inst: localInst,
     initialInstanceId: initialInst.id,
@@ -232,6 +240,7 @@ export const ContentListView = ({
     setInstances,
     updateTargets,
     updatingAll,
+    identityKey: contentIdentityKey,
     addToast,
   });
 
@@ -249,15 +258,19 @@ export const ContentListView = ({
   // Instances installed before metadata support only know file names. Hash the
   // downloaded files once and resolve them through Modrinth in the background;
   // the list stays interactive while this runs.
+  // A ledger record alone carries only the project id: title, icon, slug and
+  // the real version number live in `bamboo/identified.json`. Items without a
+  // slug are recognised once so that data is filled in, saved and does not
+  // disappear on the next start.
   const metadataMissingKey = (localInst.content || [])
-    .filter(item => item.fileName && !item.projectId && item.type !== 'worlds')
+    .filter(item => item.fileName && (!item.projectId || !item.slug) && item.type !== 'worlds')
     .map(item => item.fileName)
     .sort()
     .join('|');
 
   useEffect(() => {
     const missing = (contentRef.current || []).filter(
-      item => item.fileName && !item.projectId && item.type !== 'worlds',
+      item => item.fileName && (!item.projectId || !item.slug) && item.type !== 'worlds',
     );
     if (missing.length === 0) return;
     const attemptKey = `${localInst.id}:${missing.length}:${missing.map(item => item.fileName).sort().join('|')}`;
@@ -334,8 +347,38 @@ export const ContentListView = ({
     };
   }, [localInst.id, metadataMissingKey, setInstances, worldsFolderKey]);
 
-  const handleToggleEnabled = (itemId: string) => {
-    updateContent(items => items.map(c => c.id === itemId ? { ...c, enabled: !c.enabled } : c));
+  const handleToggleEnabled = async (itemId: string) => {
+    const item = (localInst.content || []).find(c => c.id === itemId);
+    if (!item) return;
+    // The game only looks at the file name. Flipping this list alone looked
+    // switched, but the mod kept loading and the next disk scan reverted it.
+    const nextEnabled = !item.enabled;
+    try {
+      const result = await window.electronAPI?.mods.setContentEnabled?.({
+        folderName: instanceFolderKey(localInst),
+        fileName: item.fileName || item.id,
+        type: categoryForTab(item.type),
+        enabled: nextEnabled,
+      });
+      if (!result?.success) {
+        addToast({
+          type: 'error',
+          message:
+            result?.error ||
+            (lang === 'de'
+              ? 'Datei konnte nicht umbenannt werden.'
+              : 'The file could not be renamed.'),
+        });
+        return;
+      }
+      updateContent(items => items.map(c => c.id === itemId ? {
+        ...c,
+        enabled: nextEnabled,
+        fileName: result.fileName || c.fileName,
+      } : c));
+    } catch (e) {
+      addToast({ type: 'error', message: errorMessage(e) });
+    }
   };
 
   const handleToggleLocked = (itemId: string) => {
@@ -500,6 +543,11 @@ export const ContentListView = ({
         source: item.source,
         projectVersionId: next.versionId,
         versionNumber: next.versionNumber,
+        // The core stores title, slug and icon next to the file; without them
+        // the next start would show a bare jar name again.
+        title: item.name,
+        ...(item.slug ? { slug: item.slug } : {}),
+        ...(item.iconUrl ? { iconUrl: item.iconUrl } : {}),
       };
       const curseForgeFileId = item.source === 'curseforge' ? Number(next.versionId) : NaN;
       if (Number.isFinite(curseForgeFileId) && curseForgeFileId > 0) {
@@ -1220,7 +1268,7 @@ export const ContentListView = ({
                     <UpdateMark className="w-4 h-4" />
                   </button>
                 )}                  <button
-                    onClick={() => handleToggleEnabled(item.id)}
+                    onClick={() => { void handleToggleEnabled(item.id); }}
                     className={`h-9 w-9 rounded-lg border flex items-center justify-center transition-colors cursor-pointer ${
                     item.enabled
                       ? 'border-success/20 bg-success/10 hover:bg-success/20 text-success'

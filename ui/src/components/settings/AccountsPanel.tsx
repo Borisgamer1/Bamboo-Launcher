@@ -81,11 +81,17 @@ export function AccountsPanel({
       await loadAccounts()
       if (next?.signedIn) {
         announceSuccess(
-          t(
-            lang,
-            'Erfolgreich mit Microsoft angemeldet.',
-            'Successfully signed in with Microsoft.',
-          ),
+          next.tokenStoreDegraded
+            ? t(
+                lang,
+                'Angemeldet – die Sitzung gilt nur bis zum Beenden des Launchers.',
+                'Signed in – the session lasts only until the launcher closes.',
+              )
+            : t(
+                lang,
+                'Erfolgreich mit Microsoft angemeldet.',
+                'Successfully signed in with Microsoft.',
+              ),
         )
       }
     } catch (err) {
@@ -168,6 +174,17 @@ export function AccountsPanel({
     try {
       const next = await window.electronAPI?.auth.signOut?.(status?.account?.id)
       if (next) session.apply(next)
+      // Bleibt die Sitzung trotz Abmelden gespeichert, wäre „abgemeldet“
+      // gelogen – der nächste Start meldet wieder an.
+      if (next?.error) {
+        setError(
+          t(
+            lang,
+            'Die Sitzung konnte nicht entfernt werden. Bitte prüfe die Schreibrechte des Launcher-Ordners.',
+            'The session could not be removed. Please check write access to the launcher folder.',
+          ),
+        )
+      }
     } catch (err) {
       setError(readableError(err, lang))
     } finally {
@@ -212,6 +229,27 @@ export function AccountsPanel({
         </div>
       )}
 
+      {/* Ein sichtbarer Hinweis statt einer leicht zu übersehenden Zeile im
+          Kontokasten: Wer die Meldung nicht sieht, denkt sonst, das Konto sei
+          dauerhaft gespeichert. */}
+      {status?.tokenStoreDegraded && (
+        <div className="flex items-start gap-2.5 rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-mini leading-5 text-warning">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="min-w-0">
+            <p className="m-0 font-medium">
+              {t(lang, 'Die Sitzung kann nicht dauerhaft gespeichert werden', 'The session cannot be saved permanently')}
+            </p>
+            <p className="m-0 mt-1 text-ink-secondary">
+              {t(
+                lang,
+                'Dein Microsoft-Konto bleibt nur bis zum Beenden des Launchers angemeldet.',
+                'Your Microsoft account stays signed in only until the launcher closes.',
+              )}
+            </p>
+          </div>
+        </div>
+      )}
+
       {signedIn && account ? (
         <section className="overflow-hidden rounded-[var(--r-xl)] border border-hairline bg-canvas">
           <div className="flex flex-wrap items-center gap-4 px-5 py-5">
@@ -240,19 +278,6 @@ export function AccountsPanel({
               </p>
             </div>
           </div>
-
-          {status?.tokenStoreDegraded && (
-            <div className="flex items-start gap-2 border-t border-hairline px-4 py-2.5 text-mini leading-5 text-warning">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>
-                {t(
-                  lang,
-                  'Der Betriebssystem-Tresor ist nicht verfügbar – die Sitzung gilt nur bis zum Beenden des Launchers.',
-                  'The OS secret store is unavailable – the session lasts only until the launcher closes.',
-                )}
-              </span>
-            </div>
-          )}
 
           <div className="flex flex-wrap items-center justify-end gap-2 border-t border-hairline px-5 py-3">
             {account && (

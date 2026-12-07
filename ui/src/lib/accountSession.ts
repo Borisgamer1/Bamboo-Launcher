@@ -64,7 +64,7 @@ export interface AccountSession {
 /**
  * Last known auth status.
  *
- * The real status costs a keyring read plus a token check; until it arrives the
+ * The real status costs a session-store read plus a token check; until it arrives the
  * start page showed "no account" and no 3D figure. The cached copy renders that
  * part immediately, the fresh answer replaces it a moment later.
  */

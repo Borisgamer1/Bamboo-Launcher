@@ -29,7 +29,7 @@ Ziel: `C:\AI Games-Apps\Bamboo Launcher (RUST)`
 
 **Fehlercodes, die gemappt werden müssen:** `XErr` 2148916227 (gesperrt), 2148916233 (kein Xbox-Profil), 2148916235 (Region), 2148916236/237/238 (Kinderkonto/Familie). HTTP 403 bei Schritt 3 = App-ID nicht für Minecraft freigegeben. Profil-404 = kein Java-Profil.
 
-**Persistenz:** Metadaten (Name, UUID, Avatar, expiresAt) in `accounts.json`, Tokens **nur** im OS-Secret-Store (Electron: `safeStorage`; Rust: `keyring`-Crate). Tokens nie loggen, nie an die UI geben.
+**Persistenz:** Metadaten (Name, UUID, Avatar, expiresAt) in `accounts.json`, Tokens **nur** im OS-Secret-Store (Electron: `safeStorage`; Rust: `keyring`-Crate; unter macOS bewusst ohne Schlüsselbund in einer Datei mit `0600`). Tokens nie loggen, nie an die UI geben.
 
 ## 2. Versions-Auflösung (Quelle: `electron/version/`)
 
@@ -139,7 +139,7 @@ Launchwrapper  https://libraries.minecraft.net/net/minecraft/launchwrapper/1.12/
 | Fehlertypen | `thiserror`, `anyhow` |
 | Hashes (SHA-1/SHA-256/MD5) | `sha1`, `sha2`, `md-5` |
 | ZIP (Natives, Modpacks) | `zip` |
-| Tokens im OS-Store | `keyring` |
+| Tokens im OS-Store | `keyring` (macOS: Datei mit `0600`) |
 | Browser öffnen | `open` |
 | Pfade (AppData etc.) | `directories` |
 | Logging | `tracing`, `tracing-subscriber` |

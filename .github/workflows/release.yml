@@ -1,8 +1,9 @@
 name: Release
 
-# Baut die Installer für Windows, macOS und Linux und hängt sie an das Release
-# des gepushten Tags. Der letzte Job schreibt `latest.json` aus allen
-# hochgeladenen Artefakten, damit der Updater jede Plattform bedient.
+# Baut die Installer für macOS, Windows und Linux und hängt sie an das Release
+# des gepushten Tags. Die Reihenfolge ist bewusst macOS zuerst; Windows und
+# Linux kommen im selben Lauf dazu. Der letzte Job schreibt `latest.json` aus
+# allen hochgeladenen Artefakten, damit der Updater jede Plattform bedient.
 on:
   push:
     tags: ['v*']
@@ -27,16 +28,13 @@ jobs:
     runs-on: ${{ matrix.platform }}
     strategy:
       fail-fast: false
-      # Windows zuerst, danach macOS und Linux: die Matrix laeuft in ihrer
-      # Reihenfolge, damit das Windows-Paket zuerst am Release haengt.
+      # macOS zuerst, danach Windows und Linux: die Matrix laeuft in ihrer
+      # Reihenfolge (max-parallel: 1). So legt der erste macOS-Build das
+      # Release an und haengt sein DMG an; die anderen Plattformen folgen im
+      # selben Release, sobald sie fertig sind.
       max-parallel: 1
       matrix:
         include:
-          - name: Windows
-            platform: windows-latest
-            args: ''
-            bundle: target/release/bundle
-            arch: ''
           # Zwei Architektur-Builds statt eines Universal-Builds: der Universal-
           # Build verschmilzt nur die Haupt-Binary, der Bundler erwartet aber
           # auch die CLI und bricht ab. Getrennt gebaut entstehen zwei DMGs.
@@ -50,6 +48,11 @@ jobs:
             args: '--target x86_64-apple-darwin'
             bundle: target/x86_64-apple-darwin/release/bundle
             arch: x64
+          - name: Windows
+            platform: windows-latest
+            args: ''
+            bundle: target/release/bundle
+            arch: ''
           - name: Linux
             platform: ubuntu-24.04
             args: ''

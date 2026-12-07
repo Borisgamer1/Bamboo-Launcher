@@ -22,8 +22,25 @@ const DEFAULT_AVATAR = "https://minotar.net/avatar/MHF_Steve";
 
 export type { Account };
 
+/**
+ * Windows' WebView2 understands the Chromium drag region property, WebKit
+ * (macOS and Linux) does not. There the Tauri attribute is the only way: it
+ * asks the window plugin to start dragging, which needs the capability
+ * `core:window:allow-start-dragging`. Using both on one platform would start
+ * the drag twice, so exactly one mechanism is active.
+ */
+const IS_WINDOWS =
+  typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+
 type DragRegionStyle = React.CSSProperties & { WebkitAppRegion?: 'drag' | 'no-drag' };
-const dragRegion = (region: 'drag' | 'no-drag'): DragRegionStyle => ({ WebkitAppRegion: region });
+const dragRegion = (region: 'drag' | 'no-drag'): DragRegionStyle =>
+  IS_WINDOWS ? { WebkitAppRegion: region } : {};
+
+/** The Tauri attribute is not inherited: every grabbable element needs its own. */
+type DragSurfaceProps = { 'data-tauri-drag-region'?: string };
+const dragSurface: DragSurfaceProps = IS_WINDOWS
+  ? {}
+  : { 'data-tauri-drag-region': '' };
 
 interface TopBarProps {
   activeTab: TabType;
@@ -78,9 +95,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   }, [profileDropdownOpen]);
 
   return (
-    <header data-tauri-drag-region className="relative z-20 flex h-11 w-full items-center justify-between border-b border-hairline bg-root px-4 select-none" style={dragRegion('drag')}>
+    <header {...dragSurface} className="relative z-20 flex h-11 w-full items-center justify-between border-b border-hairline bg-root px-4 select-none" style={dragRegion('drag')}>
 
-      <div className="flex-1" />
+      <div className="flex-1 self-stretch" {...dragSurface} />
 
       <div className="flex items-center gap-4" style={dragRegion('no-drag')}>
 

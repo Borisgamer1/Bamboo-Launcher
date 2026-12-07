@@ -1,16 +1,26 @@
 //! CurseForge-Client (API v1).
 //!
-//! Zwei Eigenheiten prägen den Code: Jede Anfrage braucht einen API-Key, und
-//! Downloads dürfen ohne Zustimmung des Autors verweigert werden. Der Client
-//! geht deshalb drei Wege – Metadaten-Link, `download-url`-Endpunkt, CDN – und
-//! prüft vor dem CDN, ob der Autor Fremd-Downloads überhaupt erlaubt.
+//! Drei Eigenheiten prägen den Code: Jede Anfrage braucht einen API-Key,
+//! `download-url` lässt sich für viele Dateien gar nicht erst auflösen, und
+//! seit Juli 2026 verlangt auch der CDN einen Key. Der Client geht deshalb
+//! drei Wege – Metadaten-Link, `download-url`-Endpunkt, CDN – und hängt den
+//! Key an den CDN-Download.
+//!
+//! `allowModDistribution` wird bewusst nicht ausgewertet: CurseForge liefert
+//! das Feld nur für einen Teil der Projekte und lässt `download-url` auch bei
+//! erlaubten Downloads oft leer. Eine Datei, die über ihre ID auf dem CDN
+//! liegt, ist dort abrufbar; dem Nutzer zu sagen, der Download sei verboten,
+//! war schlicht falsch.
 
 use super::http::ApiClient;
 use super::*;
 use serde::Deserialize;
 
 pub const CURSEFORGE_API: &str = "https://api.curseforge.com/v1";
-pub const CURSEFORGE_CDN: &str = "https://mediafilez.forgecdn.net/files";
+/// Der von CurseForge dokumentierte CDN-Host. `mediafilez.forgecdn.net`
+/// antwortet weiterhin, aber nur `edge` ist für die Key-Authentifizierung
+/// angekündigt.
+pub const CURSEFORGE_CDN: &str = "https://edge.forgecdn.net/files";
 
 const MINECRAFT_GAME_ID: u32 = 432;
 const MODS_CLASS_ID: u32 = 6;
@@ -26,14 +36,28 @@ impl CurseForgeClient {
         Self::with_base(api_key, CURSEFORGE_API)
     }
 
+    /// Mehrere Keys: sie werden der Reihe nach versucht. Das fängt einen Key
+    /// ab, den CurseForge nur für einzelne Endpunkte (etwa die Suche) sperrt.
+    pub fn new_with_keys(keys: Vec<String>) -> Result<Self> {
+        Self::with_base_keys(keys, CURSEFORGE_API)
+    }
+
     /// Überschreibbar, damit Tests gegen einen lokalen Server laufen.
     pub fn with_base(api_key: Option<String>, base: impl Into<String>) -> Result<Self> {
-        let key = api_key
+        Self::with_base_keys(api_key.into_iter().collect(), base)
+    }
+
+    pub fn with_base_keys(keys: Vec<String>, base: impl Into<String>) -> Result<Self> {
+        let keys: Vec<String> = keys
+            .into_iter()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
-            .ok_or(ModError::MissingApiKey)?;
+            .collect();
+        if keys.is_empty() {
+            return Err(ModError::MissingApiKey);
+        }
         Ok(Self {
-            api: ApiClient::new(base, ModSource::CurseForge)?.with_header("x-api-key", key)?,
+            api: ApiClient::new(base, ModSource::CurseForge)?.with_api_keys(keys),
             cdn_base: CURSEFORGE_CDN.to_string(),
         })
     }
@@ -71,11 +95,6 @@ impl CurseForgeClient {
             .and_then(|envelope| envelope.data)
             .map(|url| url.trim().to_string())
             .filter(|url| !url.is_empty()))
-    }
-
-    async fn allows_distribution(&self, mod_id: u64) -> Result<Option<bool>> {
-        let envelope: DataEnvelope<RawMod> = self.api.get(&format!("/mods/{mod_id}"), &[]).await?;
-        Ok(envelope.data.allow_mod_distribution)
     }
 
     /// CurseForge-Klasse eines Projekts (`6` Mod, `12` Ressourcenpaket,
@@ -226,10 +245,10 @@ impl ModProvider for CurseForgeClient {
                 size: file.size,
             });
         }
-        if self.allows_distribution(project).await? == Some(false) {
-            return Err(ModError::DistributionBlocked(version.label().to_string()));
-        }
 
+        // Kein `download-url` heißt nicht „verboten“: für einen großen Teil
+        // der Dateien liefert der Endpunkt nichts, obwohl die Datei unter
+        // ihrer ID auf dem CDN liegt. Deshalb ist der CDN-Pfad der Rückfall.
         let url =
             curseforge_cdn_url(file_id, &file.file_name, &self.cdn_base).ok_or_else(|| {
                 ModError::NoDownload(format!(
@@ -247,7 +266,7 @@ impl ModProvider for CurseForgeClient {
 }
 
 /// Baut den CDN-Pfad aus Datei-ID und Name:
-/// `https://mediafilez.forgecdn.net/files/238/222/name.jar`.
+/// `https://edge.forgecdn.net/files/238/222/name.jar`.
 pub fn curseforge_cdn_url(file_id: u64, file_name: &str, base: &str) -> Option<String> {
     if file_id == 0 || file_name.is_empty() {
         return None;
@@ -323,8 +342,6 @@ struct RawMod {
     download_count: u64,
     #[serde(default)]
     class_id: u32,
-    #[serde(default)]
-    allow_mod_distribution: Option<bool>,
     #[serde(default)]
     authors: Vec<RawAuthor>,
 }

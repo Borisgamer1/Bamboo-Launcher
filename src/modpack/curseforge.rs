@@ -3,9 +3,9 @@
 //! Ein CurseForge-Pack ist ein ZIP mit `manifest.json`, `overrides/` und den
 //! Override-Dateien. Anders als ein `.mrpack` enthält das Manifest **keine**
 //! Download-Adressen: es nennt nur `projectID` und `fileID`. Jede Datei muss
-//! deshalb einzeln über die CurseForge-API aufgelöst werden – inklusive der
-//! Frage, ob der Autor Fremd-Downloads erlaubt. Ohne API-Key lässt sich ein
-//! solches Pack nicht installieren, und das sagt der Import auch klar.
+//! deshalb einzeln über die CurseForge-API aufgelöst werden; nennt die API
+//! keinen Link, greift der CDN-Pfad aus der Datei-ID. Ohne API-Key lässt sich
+//! ein solches Pack nicht installieren, und das sagt der Import auch klar.
 //!
 //! `files` enthält ausschließlich Mods; sie landen in `mods/`. Ressourcen- und
 //! Shader-Packs kommen wie bei Modrinth über die Overrides.

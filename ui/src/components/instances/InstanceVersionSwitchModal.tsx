@@ -465,6 +465,11 @@ export const InstanceVersionSwitchModal: React.FC<InstanceVersionSwitchModalProp
               source: entry.item.source,
               projectVersionId: entry.next.versionId,
               versionNumber: entry.next.versionNumber,
+              // Titel, Slug und Icon bleiben neben der Datei, damit der
+              // Inhalt-Tab sie nach einem Neustart noch kennt.
+              title: entry.item.name,
+              ...(entry.item.slug ? { slug: entry.item.slug } : {}),
+              ...(entry.item.iconUrl ? { iconUrl: entry.item.iconUrl } : {}),
             }
             const curseForgeFileId = entry.item.source === 'curseforge'
               ? Number(entry.next.versionId)

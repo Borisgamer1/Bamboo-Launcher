@@ -29,7 +29,7 @@ wenn die Oberfläche schon läuft.
 cargo test                          # Kern- und Integrationstests
 npm --prefix ui run check:bridge    # Brücke gegen alle Tauri-Commands
 npm --prefix ui run build           # Typecheck + Produktions-Build
-node scripts/verify-release.mjs v0.2.11  # Ein veröffentlichtes Release prüfen
+node scripts/verify-release.mjs v0.2.12  # Ein veröffentlichtes Release prüfen
 ```
 
 `check:bridge` vergleicht jeden `invoke`-Aufruf mit der Rust-Signatur. Fehlt ein
@@ -124,10 +124,10 @@ passen.
 ### Veröffentlichen per Tag
 
 Der normale Weg ist ein Tag: [`.github/workflows/release.yml`](.github/workflows/release.yml)
-baut auf GitHub Windows, macOS (universal) und Linux, hängt alle Pakete samt
-`.sig` an das Release des Tags und schreibt am Ende `latest.json` aus den
-hochgeladenen Dateien. Ein Push von `v0.2.11` veröffentlicht also alles, was der
-Updater braucht.
+baut auf GitHub macOS (Apple Silicon und Intel), Windows und Linux – in dieser
+Reihenfolge, damit das Mac-Paket zuerst am Release hängt – und schreibt am Ende
+`latest.json` aus den hochgeladenen Dateien. Ein Push von `v0.2.12`
+veröffentlicht also alles, was der Updater braucht.
 
 Dafür muss im Repository unter *Settings → Secrets and variables → Actions* der
 private Schlüssel als `TAURI_SIGNING_PRIVATE_KEY` liegen (Inhalt von

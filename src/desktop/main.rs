@@ -206,6 +206,7 @@ fn main() {
             ipc::list_java,
             ipc::list_content_files,
             ipc::delete_content_file,
+            ipc::set_content_enabled,
             ipc::instance_doctor,
             ipc::doctor_fix,
             ipc::set_resource_pack_enabled,

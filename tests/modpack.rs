@@ -955,25 +955,24 @@ async fn curseforge_import_without_a_key_creates_nothing() {
 }
 
 #[tokio::test]
-async fn curseforge_import_skips_mods_that_forbid_downloads() {
+async fn curseforge_import_uses_the_cdn_when_the_api_withholds_the_url() {
     let mock = start_mock(|path| match path {
         "/v1/mods/10/files/20" => ok(serde_json::to_vec(&json!({
             "data": {
                 "id": 20,
                 "modId": 10,
-                "displayName": "Blocked Mod",
-                "fileName": "blocked-1.0.jar",
-                "fileLength": 10,
+                "displayName": "CDN Mod",
+                "fileName": "cdn-1.0.jar",
+                "fileLength": 7,
                 "downloadUrl": null,
                 "hashes": [{"value": sha1_hex(b"blocked"), "algo": 1}]
             }
         }))
         .unwrap()),
         "/v1/mods/10/files/20/download-url" => not_found(),
-        "/v1/mods/10" => ok(serde_json::to_vec(&json!({
-            "data": {"id": 10, "name": "Blocked Mod", "allowModDistribution": false}
-        }))
-        .unwrap()),
+        // Die API nennt keine Adresse – die Datei liegt aber unter ihrer ID
+        // auf dem CDN. Genau dieser Weg darf nicht als „verboten“ enden.
+        "/cdn/0/020/cdn-1.0.jar" => ok(b"blocked".to_vec()),
         _ => not_found(),
     })
     .await;
@@ -981,7 +980,7 @@ async fn curseforge_import_skips_mods_that_forbid_downloads() {
     let root = temp_root();
     write_base_version(&root, &mock.base, "1.20.1");
     // Ohne Loader läuft kein Java-Installer: der Test prüft nur, dass die
-    // übersprungene Datei den Import nicht mehr abbricht.
+    // CDN-Datei installiert wird.
     let manifest = curseforge_manifest(
         json!([]),
         vec![json!({"projectID": 10, "fileID": 20})],
@@ -989,21 +988,23 @@ async fn curseforge_import_skips_mods_that_forbid_downloads() {
     );
     let pack = build_curseforge_pack(&root, &manifest, &[]);
 
-    // Eine einzelne Datei ohne Download-Recht bricht den Pack nicht ab: sie
-    // wird übersprungen und am Ende gemeldet.
     let report = ModpackImporter::new(root.join("cache"))
         .with_curseforge_key(Some("test-key".to_string()))
         .with_curseforge_base(format!("{}/v1", mock.base))
         .with_curseforge_cdn(format!("{}/cdn", mock.base))
-        .import(&root, &pack, Some("Blockiert"))
+        .import(&root, &pack, Some("CDN-Pack"))
         .await
-        .expect("Import trotz übersprungener Datei");
-    assert_eq!(report.files, 0);
-    assert_eq!(report.failures.len(), 1);
-    let message = report.failures[0].message();
-    assert!(message.contains("20"), "{message}");
-    assert!(message.contains("Blocked Mod"), "{message}");
-    assert!(root.join("instances/Blockiert").exists());
+        .expect("Import ueber den CDN");
+    assert_eq!(report.files, 1, "Datei muss installiert sein: {report:?}");
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(
+        std::fs::read(root.join("instances/CDN-Pack/mods/cdn-1.0.jar")).unwrap(),
+        b"blocked"
+    );
+    assert!(mock
+        .paths()
+        .iter()
+        .any(|path| path == "/cdn/0/020/cdn-1.0.jar"));
 
     let _ = std::fs::remove_dir_all(&root);
 }

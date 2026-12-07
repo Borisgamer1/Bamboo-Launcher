@@ -157,27 +157,37 @@ pub fn default_settings_path() -> PathBuf {
     default_config_dir().join("settings.json")
 }
 
-/// Mitgelieferter CurseForge-API-Key.
+/// Mitgelieferte CurseForge-API-Keys, eine Zeile pro Key.
 ///
-/// Der Key wird beim Bauen in die Binary eingebettet, damit jeder Nutzer
+/// Die Keys werden beim Bauen in die Binary eingebettet, damit jeder Nutzer
 /// CurseForge ohne eigene Einrichtung verwenden kann. Die Datei ist bewusst
-/// versioniert: ein Build aus einem frischen Clone oder aus CI muss denselben
-/// Key enthalten wie ein lokaler Build.
-const BUNDLED_CURSEFORGE_API_KEY: &str = include_str!("../resources/curseforge-key.txt");
+/// versioniert: ein Build aus einem frischen Clone oder aus CI muss dieselben
+/// Keys enthalten wie ein lokaler Build. Mehrere Keys sind kein Zufall: die
+/// API kann einen Key für einzelne Endpunkte sperren, und der Client wechselt
+/// dann auf den nächsten.
+const BUNDLED_CURSEFORGE_API_KEYS: &str = include_str!("../resources/curseforge-key.txt");
 
-/// Der eingebettete Key, oder `None`, wenn die Datei leer ist.
+/// Alle eingebetteten Keys in der Reihenfolge der Datei.
 ///
 /// Getrimmt und ohne versehentliche Anfuehrungszeichen: ein per Copy-and-paste
-/// gesetzter Key darf an Whitespace oder `"…"` nicht scheitern.
+/// gesetzter Key darf an Whitespace oder `"…"` nicht scheitern. Leere Zeilen
+/// und `#`-Kommentare werden übersprungen.
+pub fn bundled_curseforge_api_keys() -> Vec<String> {
+    BUNDLED_CURSEFORGE_API_KEYS
+        .lines()
+        .map(str::trim)
+        .map(|line| {
+            line.trim_matches(|ch| ch == '"' || ch == '\'' || ch == '\u{feff}')
+                .trim()
+        })
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Der erste eingebettete Key, oder `None`, wenn die Datei leer ist.
 pub fn bundled_curseforge_api_key() -> Option<String> {
-    let key = BUNDLED_CURSEFORGE_API_KEY
-        .trim()
-        .trim_matches(|ch| ch == '"' || ch == '\'' || ch == '\u{feff}');
-    if key.is_empty() {
-        None
-    } else {
-        Some(key.to_string())
-    }
+    bundled_curseforge_api_keys().into_iter().next()
 }
 
 /// Einstellungsordner der alten Electron-Fassung.
@@ -253,13 +263,19 @@ mod tests {
     /// deshalb prüft der Test auch die Form.
     #[test]
     fn build_ships_a_usable_curseforge_key() {
-        let key = bundled_curseforge_api_key()
-            .expect("resources/curseforge-key.txt fehlt oder ist leer");
-        assert!(key.len() >= 40, "Key wirkt abgeschnitten: {} Zeichen", key.len());
+        let keys = bundled_curseforge_api_keys();
         assert!(
-            !key.chars().any(char::is_whitespace),
-            "Key enthält Leerzeichen oder Zeilenumbrüche"
+            !keys.is_empty(),
+            "resources/curseforge-key.txt fehlt oder enthält nur Kommentare"
         );
+        for key in &keys {
+            assert!(key.len() >= 40, "Key wirkt abgeschnitten: {} Zeichen", key.len());
+            assert!(
+                !key.chars().any(char::is_whitespace),
+                "Key enthält Leerzeichen oder Zeilenumbrüche"
+            );
+        }
+        assert_eq!(bundled_curseforge_api_key().as_deref(), Some(keys[0].as_str()));
     }
 
     #[test]

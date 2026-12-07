@@ -190,6 +190,7 @@ const bridge = {
     listContentFiles: (data: unknown) => call<string[]>('list_content_files', { data }),
     identifyContentFiles: (data: unknown) => call('identify_content_files', { data }),
     deleteContentFile: (data: unknown) => call<boolean>('delete_content_file', { data }),
+    setContentEnabled: (data: unknown) => call('set_content_enabled', { data }),
     onModpackProgress: (callback: (data: unknown) => void) =>
       subscribe('modpack-install-progress', callback),
   },

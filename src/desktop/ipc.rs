@@ -19,7 +19,7 @@ use bamboo_launcher::loader::{parse_loader_profile_id, LoaderInstaller};
 use bamboo_launcher::modpack::ModpackImporter;
 use bamboo_launcher::mods::{self, Loader};
 use bamboo_launcher::sessions;
-use bamboo_launcher::token_store::{self, KeyringStore, SessionManager};
+use bamboo_launcher::token_store::{self, ResilientStore, SessionManager};
 use bamboo_launcher::version;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -223,8 +223,11 @@ fn merge(base: &mut Value, patch: &Value) {
     }
 }
 
-pub(crate) fn session_manager() -> SessionManager<KeyringStore> {
-    SessionManager::new(KeyringStore::new())
+/// Der System-Speicher mit Rückfall auf den Arbeitsspeicher: scheitert das
+/// Speichern, bleibt die Anmeldung trotzdem nutzbar und die Oberfläche warnt
+/// über `tokenStoreDegraded`.
+pub(crate) fn session_manager() -> SessionManager<ResilientStore> {
+    SessionManager::new(ResilientStore::new())
 }
 
 fn auth_status_from(book: &token_store::AccountBook, pending: bool) -> Value {
@@ -234,7 +237,7 @@ fn auth_status_from(book: &token_store::AccountBook, pending: bool) -> Value {
             json!({
                 "signedIn": true,
                 "pending": pending,
-                "tokenStoreDegraded": false,
+                "tokenStoreDegraded": token_store::storage_degraded(),
                 "account": {
                     "id": session.uuid,
                     "name": session.username,
@@ -251,7 +254,7 @@ fn auth_status_from(book: &token_store::AccountBook, pending: bool) -> Value {
         None => json!({
             "signedIn": false,
             "pending": pending,
-            "tokenStoreDegraded": false,
+            "tokenStoreDegraded": token_store::storage_degraded(),
             "account": null,
         }),
     }
@@ -339,15 +342,21 @@ fn safe_file_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
-fn content_dir(instance_dir: &Path, item_type: &str) -> PathBuf {
-    let sub = match item_type {
+/// Kanonischer Ordnername einer Inhaltsart. Die Oberfläche schickt je nach
+/// Aufruf `mod`/`mods`, `shader`/`shaderpacks` usw.; Cache-Schlüssel und
+/// Ordner müssen für jede Schreibweise derselbe sein.
+fn content_kind(item_type: &str) -> &'static str {
+    match item_type {
         "resourcepacks" | "resourcepack" => "resourcepacks",
-        "shaderpacks" | "shaderpack" | "shaders" => "shaderpacks",
+        "shaderpacks" | "shaderpack" | "shader" | "shaders" => "shaderpacks",
         "datapacks" | "datapack" => "datapacks",
         "worlds" | "world" | "saves" => "saves",
         _ => "mods",
-    };
-    instance_dir.join(sub)
+    }
+}
+
+fn content_dir(instance_dir: &Path, item_type: &str) -> PathBuf {
+    instance_dir.join(content_kind(item_type))
 }
 
 /// Entfernt eine Datei samt ihrer deaktivierten Variante. Fehler werden
@@ -618,9 +627,10 @@ fn cached_mod_metadata(
     cache: &mut HashMap<String, CachedModMeta>,
     path: &Path,
     file_name: &str,
+    size: u64,
+    modified: u64,
     dirty: &mut bool,
 ) -> Option<instances::ModMetadata> {
-    let (size, modified) = file_size_and_mtime(path);
     // `x.jar.disabled` und `x.jar` sind dieselbe Datei; ein Deaktivieren soll
     // sie nicht neu einlesen lassen.
     let key = file_name
@@ -656,6 +666,11 @@ fn disk_content(instance_dir: &Path, ledger: Option<&mods::ModLedger>) -> (Vec<V
         .and_then(|value| serde_json::from_value(value).ok())
         .unwrap_or_default();
     let mut cache_dirty = false;
+    // Was Modrinth/CurseForge über eine Datei wissen (Titel, Icon, Slug,
+    // Version), steht in `bamboo/identified.json`. Ohne diesen Blick zeigte
+    // der Inhalt-Tab nach jedem Neustart wieder nur den JAR-Namen ohne Icon,
+    // obwohl die Erkennung jeden Start erneut dieselben Daten geholt hat.
+    let identities = mods::cache::IdentityCache::load(instance_dir);
     for item_type in ["mods", "resourcepacks", "shaderpacks", "datapacks"] {
         let dir = instance_dir.join(item_type);
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -668,27 +683,47 @@ fn disk_content(instance_dir: &Path, ledger: Option<&mods::ModLedger>) -> (Vec<V
             .collect();
         names.sort_by_key(|name| name.to_lowercase());
         for file_name in names {
+            let path = dir.join(&file_name);
+            let (size, modified) = file_size_and_mtime(&path);
             let metadata = if item_type == "mods" {
                 cached_mod_metadata(
                     &mut cache,
-                    &dir.join(&file_name),
+                    &path,
                     &file_name,
+                    size,
+                    modified,
                     &mut cache_dirty,
                 )
             } else {
                 None
             };
+            let plain_name = file_name.strip_suffix(".disabled").unwrap_or(&file_name);
+            // Eine Erkennung kann unter dem deaktivierten Namen oder dem
+            // Basisnamen abgelegt sein; beide Varianten gehören zur Datei.
+            let matched = [file_name.as_str(), plain_name].iter().find_map(|name| {
+                identities.get_fuzzy(&format!("{item_type}/{name}"), size, modified)
+            });
+            let identified = matched.map(|(identified, _)| identified);
+            // Ein Treffer nur über die Größe kann zu ersetztem Inhalt gehören.
+            // Name und Icon bleiben stehen, Projekt und Slug nicht: die
+            // Erkennung läuft dann einmal und schreibt den frischen Stempel.
+            let exact = matched.map(|(_, exact)| exact).unwrap_or(true);
             let stem = file_name
                 .trim_end_matches(".disabled")
                 .trim_end_matches(".jar")
                 .trim_end_matches(".zip")
                 .to_string();
-            let name = metadata
-                .as_ref()
-                .and_then(|meta| meta.name.clone().or_else(|| meta.id.clone()))
+            let name = identified
+                .map(|entry| entry.name.trim())
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    metadata
+                        .as_ref()
+                        .and_then(|meta| meta.name.clone().or_else(|| meta.id.clone()))
+                })
                 .unwrap_or(stem);
             let mod_id = metadata.as_ref().and_then(|meta| meta.id.clone());
-            let plain_name = file_name.strip_suffix(".disabled").unwrap_or(&file_name);
             let record = if item_type == "mods" {
                 ledger.and_then(|ledger| {
                     ledger
@@ -701,7 +736,18 @@ fn disk_content(instance_dir: &Path, ledger: Option<&mods::ModLedger>) -> (Vec<V
             };
             let version_number = record
                 .map(|record| record.version_number.clone())
-                .filter(|value| !value.trim().is_empty())
+                // Alte Bestände trugen den Dateinamen als Version ein. Die
+                // erkannte Version ist dann die richtige Anzeige, sonst stünde
+                // für immer `sodium-0.6.9.jar` als Version in der Liste.
+                .filter(|value| {
+                    let value = value.trim();
+                    !value.is_empty() && value != plain_name
+                })
+                .or_else(|| {
+                    identified
+                        .map(|entry| entry.version_number.trim().to_string())
+                        .filter(|value| !value.is_empty())
+                })
                 .or_else(|| metadata.as_ref().and_then(|meta| meta.version.clone()))
                 .unwrap_or_default();
             if item_type == "mods" {
@@ -720,12 +766,29 @@ fn disk_content(instance_dir: &Path, ledger: Option<&mods::ModLedger>) -> (Vec<V
             if let Some(mod_id) = mod_id {
                 item["modId"] = json!(mod_id);
             }
+            if let Some(identified) = identified {
+                if exact && !identified.slug.trim().is_empty() {
+                    item["slug"] = json!(identified.slug);
+                }
+                if !identified.icon_url.trim().is_empty() {
+                    item["iconUrl"] = json!(identified.icon_url);
+                }
+            }
             if let Some(record) = record {
                 item["projectId"] = json!(record.project_id);
                 item["source"] = json!(match record.source {
                     mods::ModSource::Modrinth => "modrinth",
                     mods::ModSource::CurseForge => "curseforge",
                 });
+            } else if let Some(identified) = identified {
+                if exact && !identified.project_id.trim().is_empty() {
+                    item["projectId"] = json!(identified.project_id);
+                }
+                if exact {
+                    if let Some(source) = mods::ModSource::parse(&identified.source) {
+                        item["source"] = json!(source.slug());
+                    }
+                }
             }
             items.push(item);
         }
@@ -1512,14 +1575,30 @@ pub fn auth_logout(app: AppHandle, account_id: Option<String>) -> Value {
     let target = account_id
         .filter(|id| !id.trim().is_empty())
         .or_else(|| book.active.clone());
+    // Ein Abmelden, das die Sitzung nicht wirklich entfernt, muss als Fehler
+    // ankommen: Sonst zeigte die Oberfläche „abgemeldet“, während der nächste
+    // Start den Nutzer wieder anmeldet.
+    let mut failure: Option<String> = None;
     let book = match target {
-        Some(id) => manager.remove_account(&id).unwrap_or(book),
-        None => {
-            let _ = manager.clear();
-            token_store::AccountBook::default()
-        }
+        Some(id) => match manager.remove_account(&id) {
+            Ok(book) => book,
+            Err(error) => {
+                failure = Some(error.to_string());
+                book
+            }
+        },
+        None => match manager.clear() {
+            Ok(()) => token_store::AccountBook::default(),
+            Err(error) => {
+                failure = Some(error.to_string());
+                book
+            }
+        },
     };
-    let status = auth_status_from(&book, false);
+    let mut status = auth_status_from(&book, false);
+    if let Some(error) = failure {
+        status["error"] = json!(error);
+    }
     let _ = app.emit("bamboo:auth:changed", status.clone());
     status
 }
@@ -2066,7 +2145,12 @@ pub fn delete_content_file(data: Value) -> bool {
     // mehrere Namensvarianten und ein paar Wiederholungen statt eines
     // einzelnen Versuchs.
     let bare = name.trim_end_matches(".disabled").to_string();
-    for candidate in [name.to_string(), format!("{name}.disabled"), bare.clone(), format!("{bare}.disabled")] {
+    for candidate in [
+        name.to_string(),
+        format!("{name}.disabled"),
+        bare.clone(),
+        format!("{bare}.disabled"),
+    ] {
         let target = dir.join(&candidate);
         if !target.is_file() {
             continue;
@@ -2080,12 +2164,100 @@ pub fn delete_content_file(data: Value) -> bool {
         }
         for attempt in 0..3 {
             if std::fs::remove_file(&target).is_ok() {
+                // Die Erkennung hängt am Dateinamen. Ein zurückbleibender
+                // Eintrag gäbe einer später gleichnamigen Datei das falsche
+                // Projekt samt Name und Icon.
+                let mut identities = mods::cache::IdentityCache::load(&instance_dir);
+                let kind = content_kind(item_type);
+                let mut removed = false;
+                for name in [
+                    candidate.clone(),
+                    format!("{candidate}.disabled"),
+                    bare.clone(),
+                    format!("{bare}.disabled"),
+                ] {
+                    removed |= identities.remove(&format!("{kind}/{name}"));
+                }
+                if removed {
+                    identities.save(&instance_dir);
+                }
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(120 * (attempt + 1)));
         }
     }
     false
+}
+
+/// Schaltet eine Inhaltsdatei auf der Platte an oder aus.
+///
+/// Der Loader kennt nur den Dateinamen: deaktiviert heißt `x.jar.disabled`.
+/// Ohne dieses Umbenennen änderte die Oberfläche nur ihre eigene Liste, das
+/// Spiel lud die Datei aber weiter – und der nächste Platten-Scan machte den
+/// Schalter wieder rückgängig.
+#[tauri::command]
+pub fn set_content_enabled(data: Value) -> Value {
+    let root = load_rust_settings().game_root;
+    let folder = data.get("folderName").and_then(Value::as_str).unwrap_or("");
+    let item_type = data.get("type").and_then(Value::as_str).unwrap_or("mods");
+    let enabled = data
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let Some(name) = data.get("fileName").and_then(Value::as_str) else {
+        return json!({"success": false, "error": "fileName fehlt", "code": "invalid-name"});
+    };
+    let name = match safe_file_name(name) {
+        Ok(name) => name,
+        Err(error) => return json!({"success": false, "error": error, "code": "invalid-name"}),
+    };
+    let Ok(instance_dir) = instance_dir_or(&root, folder) else {
+        return json!({"success": false, "error": "Ungültiger Instanzname.", "code": "invalid-name"});
+    };
+    match toggle_content_file(&instance_dir, item_type, name, enabled) {
+        Ok(file_name) => json!({"success": true, "fileName": file_name}),
+        Err(error) => error,
+    }
+}
+
+/// Die reine Plattenarbeit des Schalters: umbenennen und die Erkennung
+/// mitziehen. Getrennt vom Tauri-Command, damit sie ohne Spielwurzel prüfbar
+/// bleibt.
+pub(crate) fn toggle_content_file(
+    instance_dir: &Path,
+    item_type: &str,
+    name: &str,
+    enabled: bool,
+) -> std::result::Result<String, Value> {
+    let kind = content_kind(item_type);
+    let dir = instance_dir.join(kind);
+    let bare = name.trim_end_matches(".disabled");
+    let (from_name, to_name) = if enabled {
+        (format!("{bare}.disabled"), bare.to_string())
+    } else {
+        (bare.to_string(), format!("{bare}.disabled"))
+    };
+    let from = dir.join(&from_name);
+    let to = dir.join(&to_name);
+    if !from.is_file() {
+        // Die Datei liegt schon im gewünschten Zustand; das ist kein Fehler.
+        if to.is_file() {
+            return Ok(to_name);
+        }
+        return Err(
+            json!({"success": false, "error": "Datei nicht gefunden.", "code": "not-found"}),
+        );
+    }
+    if let Err(error) = std::fs::rename(&from, &to) {
+        return Err(json!({"success": false, "error": error.to_string(), "code": "io"}));
+    }
+    // Die Erkennung hängt am Dateinamen; nach dem Umbenennen stünden sonst
+    // Name und Icon nicht mehr in der Liste, bis erneut gesucht wird.
+    let mut identities = mods::cache::IdentityCache::load(instance_dir);
+    if identities.rename(&format!("{kind}/{from_name}"), &format!("{kind}/{to_name}")) {
+        identities.save(instance_dir);
+    }
+    Ok(to_name)
 }
 
 /// Diagnose einer Instanz. Der Bericht ist bewusst Klartext: Die Oberfläche
@@ -2131,7 +2303,10 @@ pub fn set_resource_pack_enabled(data: Value) -> Value {
     let Some(name) = data.get("fileName").and_then(Value::as_str) else {
         return json!({"success": false, "error": "fileName fehlt"});
     };
-    let enabled = data.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let enabled = data
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     match launcher::set_resource_pack_enabled(&instance_dir, name, enabled) {
         Ok(changed) => json!({
             "success": true,
@@ -2209,14 +2384,11 @@ fn remember_identified_mod(
     } else {
         identified.version_number.clone()
     };
-    if previous
-        .as_ref()
-        .is_some_and(|record| {
-            record.file_name == file_name
-                && record.source == source
-                && record.version_number == version_number
-        })
-    {
+    if previous.as_ref().is_some_and(|record| {
+        record.file_name == file_name
+            && record.source == source
+            && record.version_number == version_number
+    }) {
         return false;
     }
     ledger.upsert(mods::ModRecord {
@@ -2229,8 +2401,13 @@ fn remember_identified_mod(
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| file_name.to_string()),
         version_number,
-        installed_at: previous.as_ref().map(|record| record.installed_at).unwrap_or_default(),
-        required_by: previous.map(|record| record.required_by).unwrap_or_default(),
+        installed_at: previous
+            .as_ref()
+            .map(|record| record.installed_at)
+            .unwrap_or_default(),
+        required_by: previous
+            .map(|record| record.required_by)
+            .unwrap_or_default(),
     });
     true
 }
@@ -2310,14 +2487,24 @@ pub async fn identify_content_files(data: Value) -> Value {
             continue;
         };
         let (size, modified) = file_stamp(&meta);
-        let cache_key = format!("{item_type}/{file_name}");
+        // Der Cache-Schlüssel nennt die Datei, wie sie wirklich auf der
+        // Platte heißt: sonst traf ein Aufruf mit „x.jar“ den Eintrag von
+        // „x.jar.disabled“ nie wieder, und jede Sitzung suchte erneut.
+        let kind = content_kind(&item_type);
+        let actual_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| file_name.clone());
+        let cache_key = format!("{kind}/{actual_name}");
         // Unveränderte Dateien kosten keinen Netzaufruf; der Tab zeigt ihren
         // Namen auch dann, wenn Modrinth oder CurseForge gerade nicht antworten.
         if let Some(identified) = cache.get(&cache_key, size, modified) {
             // Auch ein Cache-Treffer muss die Bestandsdatei reparieren: Sie
             // kann fehlen oder noch den alten Dateinamen tragen.
-            if item_type.starts_with("mod") {
-                let ledger_name = file_name.strip_suffix(".disabled").unwrap_or(&file_name);
+            if kind == "mods" {
+                let ledger_name = actual_name
+                    .strip_suffix(".disabled")
+                    .unwrap_or(&actual_name);
                 if remember_identified_mod(&mut ledger, identified, ledger_name) {
                     ledger_dirty = true;
                 }
@@ -2344,7 +2531,7 @@ pub async fn identify_content_files(data: Value) -> Value {
             .iter()
             .map(|(_, _, candidate, _, _, _)| candidate.clone())
             .collect();
-        let found = mods::identify::identify(&batch, curseforge_api_key()).await;
+        let found = mods::identify::identify_with_keys(&batch, curseforge_api_keys()).await;
 
         for (display_name, cache_key, candidate, metadata, size, modified) in candidates {
             if let Some(identified) = found.get(&candidate.file_name) {
@@ -2487,11 +2674,12 @@ pub async fn check_mod_updates(data: Value) -> Value {
         .unwrap_or_default();
     json!({
         "resolved": report.resolved,
-        "updates": report
+                    "updates": report
             .updates
             .into_iter()
             .map(|entry| json!({
                 "file": entry.file,
+                "projectId": entry.project_id,
                 "versionNumber": entry.version_number,
                 "versionId": entry.version_id,
                 "gameVersions": entry.game_versions,
@@ -2540,21 +2728,26 @@ async fn download_to(url: &str, dest: &Path) -> Result<u64, String> {
 // CurseForge
 // ---------------------------------------------------------------------------
 
-/// Jeder Build bringt denselben CurseForge-Key mit.
+/// Jeder Build bringt dieselben CurseForge-Keys mit.
 ///
-/// Niemand muss einen eigenen Key eintragen: der eingebettete Key gilt für
-/// alle Nutzer. `BAMBOO_CURSEFORGE_API_KEY` überschreibt ihn ausschließlich
+/// Niemand muss einen eigenen Key eintragen: die eingebetteten Keys gelten für
+/// alle Nutzer. `BAMBOO_CURSEFORGE_API_KEY` überschreibt sie ausschließlich
 /// für Entwicklung und Tests. Gespeicherte Keys aus älteren Fassungen werden
 /// bewusst nicht mehr befragt – ein dort abgelaufener Key hat schon einmal den
 /// gültigen Build-Key verdrängt und die Mod-Suche lahmgelegt.
-pub(crate) fn curseforge_api_key() -> Option<String> {
+pub(crate) fn curseforge_api_keys() -> Vec<String> {
     if let Ok(value) = std::env::var("BAMBOO_CURSEFORGE_API_KEY") {
         let value = value.trim().to_string();
         if !value.is_empty() {
-            return Some(value);
+            return vec![value];
         }
     }
-    config::bundled_curseforge_api_key()
+    config::bundled_curseforge_api_keys()
+}
+
+/// Erster Key – für Aufrufer, die nur einen einzelnen brauchen.
+pub(crate) fn curseforge_api_key() -> Option<String> {
+    curseforge_api_keys().into_iter().next()
 }
 
 /// Fehlerform, die `ui/src/lib/curseforge.ts` in Titel und Text übersetzt.
@@ -2575,7 +2768,8 @@ fn curseforge_failure(error: &mods::ModError) -> Value {
 }
 
 fn curseforge_client() -> std::result::Result<mods::CurseForgeClient, Value> {
-    mods::CurseForgeClient::new(curseforge_api_key()).map_err(|error| curseforge_failure(&error))
+    mods::CurseForgeClient::new_with_keys(curseforge_api_keys())
+        .map_err(|error| curseforge_failure(&error))
 }
 
 #[tauri::command]
@@ -2744,6 +2938,27 @@ pub async fn install_mod(app: AppHandle, data: Value) -> Value {
         .unwrap_or("")
         .trim()
         .to_string();
+    // Titel, Slug und Icon kennt die Oberfläche beim Installieren bereits.
+    // Sie werden neben dem Bestand abgelegt, damit der Inhalt-Tab sie nach
+    // einem Neustart ohne neue Suche zeigt.
+    let project_title = data
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let project_slug = data
+        .get("slug")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let project_icon = data
+        .get("iconUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let Ok(filename) = data
         .get("filename")
         .and_then(Value::as_str)
@@ -2799,7 +3014,14 @@ pub async fn install_mod(app: AppHandle, data: Value) -> Value {
     if let Some(hash) = sha1 {
         spec = spec.with_sha1(hash);
     }
-    match FileDownloader::new().download_all(vec![spec], |_| {}).await {
+    // Der CDN verlangt seit Juli 2026 einen Key; er geht nur an
+    // `*.forgecdn.net`, nie an eine fremde Download-Adresse.
+    let downloader = FileDownloader::new().with_forge_api_key(if curseforge_file_id.is_some() {
+        curseforge_api_key()
+    } else {
+        None
+    });
+    match downloader.download_all(vec![spec], |_| {}).await {
         Ok(_) => {
             // Ressourcenpakete landen im Ordner, aber Minecraft lädt nur, was
             // in der options.txt steht. Sofort auswählen und für den nächsten
@@ -2809,29 +3031,41 @@ pub async fn install_mod(app: AppHandle, data: Value) -> Value {
                 let _ = launcher::remember_resource_pack(&instance_dir, &filename);
                 let _ = launcher::enable_resource_pack(&instance_dir, &filename);
             }
+            // Eine Quelle gehört zu jeder Installation, nicht nur zum
+            // Bestand: auch Ressourcenpakete sollen nach einem Neustart ihr
+            // Projekt kennen. Eine numerische ID ohne Quelle ist CurseForge.
+            let mod_source = requested_source
+                .or_else(|| {
+                    curseforge_file_id
+                        .is_some()
+                        .then_some(mods::ModSource::CurseForge)
+                })
+                .or_else(|| {
+                    (!project_id.is_empty() && project_id.chars().all(|ch| ch.is_ascii_digit()))
+                        .then_some(mods::ModSource::CurseForge)
+                })
+                .unwrap_or(mods::ModSource::Modrinth);
             // A download from the browser must update the same ledger the
             // modpack/CLI installer uses. Without this record the file loses
             // its project id on the next app start, which made it show up as
             // "not installed" in search and as a second copy after updates.
             if is_mod && !project_id.is_empty() {
-                let source = requested_source
-                    .or_else(|| {
-                        curseforge_file_id
-                            .is_some()
-                            .then_some(mods::ModSource::CurseForge)
-                    })
-                    .or_else(|| {
-                        project_id
-                            .chars()
-                            .all(|ch| ch.is_ascii_digit())
-                            .then_some(mods::ModSource::CurseForge)
-                    })
-                    .unwrap_or(mods::ModSource::Modrinth);
                 let mut ledger = mods::ModLedger::load(&instance_dir).unwrap_or_default();
                 let previous = ledger.find(&project_id).cloned();
                 if let Some(record) = &previous {
                     if record.file_name != filename {
                         remove_content_variants(&dir, &record.file_name);
+                        // Die Erkennung hängt am Dateinamen; der alte Eintrag
+                        // gehört zur entfernten Datei und würde einer später
+                        // gleichnamigen ein falsches Projekt zuschreiben.
+                        let mut identities = mods::cache::IdentityCache::load(&instance_dir);
+                        if identities.remove(&format!(
+                            "{}/{}",
+                            content_kind(&item_type),
+                            record.file_name
+                        )) {
+                            identities.save(&instance_dir);
+                        }
                     }
                 }
                 // An old disabled copy would otherwise sit next to the fresh
@@ -2839,17 +3073,17 @@ pub async fn install_mod(app: AppHandle, data: Value) -> Value {
                 let _ = std::fs::remove_file(dir.join(format!("{filename}.disabled")));
                 ledger.upsert(mods::ModRecord {
                     file_name: filename.to_string(),
-                    source,
+                    source: mod_source,
                     project_id: project_id.clone(),
                     version_id: if project_version_id.is_empty() {
                         filename.to_string()
                     } else {
-                        project_version_id
+                        project_version_id.clone()
                     },
                     version_number: if version_number.is_empty() {
                         filename.to_string()
                     } else {
-                        version_number
+                        version_number.clone()
                     },
                     installed_at: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -2860,6 +3094,53 @@ pub async fn install_mod(app: AppHandle, data: Value) -> Value {
                         .unwrap_or_default(),
                 });
                 let _ = ledger.save(&instance_dir);
+            }
+            if !project_id.is_empty() {
+                // Der Inhalt-Tab liest `bamboo/identified.json`; ohne diesen
+                // Eintrag stünden nach einem Neustart wieder JAR-Name und
+                // Platzhalter ohne Icon in der Liste.
+                let key = format!("{}/{filename}", content_kind(&item_type));
+                let stem = filename
+                    .trim_end_matches(".jar")
+                    .trim_end_matches(".zip")
+                    .to_string();
+                let (size, modified) = file_size_and_mtime(&dest);
+                let mut identities = mods::cache::IdentityCache::load(&instance_dir);
+                // Die Oberfläche kennt bei Ressourcen- und Shaderpaketen vor
+                // der Erkennung teils nur den Dateinamen als Titel. Ein schon
+                // erkannter Projektname darf deshalb nicht überschrieben
+                // werden, sonst zeigte die Liste nach einem Update den
+                // Dateinamen statt des Projekttitels.
+                // Nur der Eintrag desselben Projekts darf Titel, Slug und
+                // Icon spenden; sonst verband ein Update das neue Projekt
+                // mit dem Namen des alten.
+                let known = identities
+                    .peek(&key)
+                    .filter(|entry| !entry.project_id.is_empty() && entry.project_id == project_id);
+                let keep = |incoming: &str, old: Option<&str>| -> String {
+                    let incoming = incoming.trim();
+                    if !incoming.is_empty() && incoming != stem {
+                        return incoming.to_string();
+                    }
+                    old.unwrap_or("").trim().to_string()
+                };
+                let name = keep(&project_title, known.map(|entry| entry.name.as_str()));
+                let slug = keep(&project_slug, known.map(|entry| entry.slug.as_str()));
+                let icon_url = keep(&project_icon, known.map(|entry| entry.icon_url.as_str()));
+                identities.insert(
+                    key,
+                    size,
+                    modified,
+                    mods::identify::Identified {
+                        source: mod_source.slug().to_string(),
+                        project_id: project_id.clone(),
+                        slug,
+                        name,
+                        icon_url,
+                        version_number: version_number.clone(),
+                    },
+                );
+                identities.save(&instance_dir);
             }
             let _ = app.emit(
                 "background-task-progress",
@@ -2964,8 +3245,9 @@ pub async fn install_modpack(app: AppHandle, data: Value) -> Value {
 
     let progress_app = app.clone();
     let progress_folder = folder.clone();
-    let importer =
-        ModpackImporter::new(config::default_cache_dir()).with_install_progress(move |event| {
+    let importer = ModpackImporter::new(config::default_cache_dir())
+        .with_curseforge_keys(curseforge_api_keys())
+        .with_install_progress(move |event| {
             let percent = if event.progress.total == 0 {
                 0
             } else {
@@ -3039,9 +3321,7 @@ pub async fn install_modpack(app: AppHandle, data: Value) -> Value {
 }
 
 /// Übersprungene Pack-Dateien als fertige Zeilen für die Oberfläche.
-fn warnings_of(
-    failures: &[bamboo_launcher::modpack::curseforge::FileFailure],
-) -> Vec<String> {
+fn warnings_of(failures: &[bamboo_launcher::modpack::curseforge::FileFailure]) -> Vec<String> {
     failures
         .iter()
         .map(bamboo_launcher::modpack::curseforge::FileFailure::message)
@@ -3056,8 +3336,14 @@ fn warnings_of(
 /// zusätzlich in den Launcher einkompiliert: ein GitHub-Ausfall oder ein
 /// fehlendes Netz darf den Shop nicht leer lassen.
 const SHOP_BASE: &str = "https://raw.githubusercontent.com/Borisgamer1/Bamboo-Cosmetics/main/";
-const SHOP_CATALOG_URL: &str =
-    "https://raw.githubusercontent.com/Borisgamer1/Bamboo-Cosmetics/main/catalog.json";
+/// Spiegel derselben Dateien über jsDelivr; springt ein, wenn GitHub raw
+/// blockiert ist oder nicht antwortet.
+const SHOP_CDN_BASE: &str = "https://cdn.jsdelivr.net/gh/Borisgamer1/Bamboo-Cosmetics@main/";
+/// Zuerst GitHub (immer aktuell), dann der CDN-Spiegel.
+const SHOP_CATALOG_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/Borisgamer1/Bamboo-Cosmetics/main/catalog.json",
+    "https://cdn.jsdelivr.net/gh/Borisgamer1/Bamboo-Cosmetics@main/catalog.json",
+];
 const BUNDLED_SHOP_CATALOG: &str = include_str!("../../BambooCosmetics/catalog.json");
 
 /// Der Electron-Vorgänger hat die Pakete hier abgelegt; der Rust-Kern liest
@@ -3104,11 +3390,24 @@ fn cosmetics_excluded_instances() -> Vec<String> {
 /// jeder nicht ausgeschlossenen Instanz, ausgeschlossene verlieren nur ihre
 /// unveränderte Kopie.
 fn sync_cosmetics_into_instances(root: &Path) -> instances::CosmeticMirrorReport {
+    sync_cosmetics_into_instances_matching(root, None)
+}
+
+/// `only` verteilt genau eine Datei und meldet auch nur deren Kopien. So kann
+/// das Installieren sagen, ob das eben geladene Paket in den Instanzen ankam.
+fn sync_cosmetics_into_instances_matching(
+    root: &Path,
+    only: Option<&str>,
+) -> instances::CosmeticMirrorReport {
     let Ok(list) = manager(root).list() else {
         return instances::CosmeticMirrorReport::default();
     };
     let excluded = cosmetics_excluded_instances();
-    let report = instances::mirror_cosmetic_packages(&list, &cosmetics_dir(), &excluded);
+    let library = cosmetics_dir();
+    let report = match only {
+        Some(file) => instances::mirror_cosmetic_package(&list, &library, &excluded, file),
+        None => instances::mirror_cosmetic_packages(&list, &library, &excluded),
+    };
     // Die Pakete allein zeigen im Spiel nichts: erst die Cosmetics-Mod liest
     // `bamboo/cosmetics`. Sie gehört deshalb in jede 26.3-Fabric-Instanz, die
     // nicht ausgeschlossen ist – und aus keiner anderen.
@@ -3201,38 +3500,194 @@ fn shop_items(catalog: &Value) -> Vec<Value> {
     items
 }
 
-/// Fernkatalog, sonst der einkompilierte. Der Fehler wird nur gemeldet, wenn
-/// auch der lokale Katalog fehlt – so bleibt der Shop still benutzbar.
+/// Zuletzt erfolgreich geladener Katalog. GitHub-Ausfälle und ein Neustart
+/// dürfen den Shop nicht auf den Stand des Launcher-Builds zurückwerfen.
+fn shop_cache_path() -> PathBuf {
+    cosmetics_dir().join("shop-catalog.json")
+}
+
+fn cached_shop_catalog() -> Option<Value> {
+    let catalog = read_json(&shop_cache_path())?;
+    catalog
+        .get("items")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())?;
+    Some(catalog)
+}
+
+/// Hält Name, Slots und Seltenheit bereits installierter Pakete am Katalog.
+/// Die `.cosmiq`-Datei trägt nur die Grafik; ohne diese Auffrischung bliebe
+/// eine umbenannte oder neu einsortierte Cosmetic in der Bibliothek veraltet.
+fn remember_shop_metadata(items: &[Value]) {
+    if items.is_empty() {
+        return;
+    }
+    let dir = cosmetics_dir();
+    let mut index = shop_index();
+    let mut changed = false;
+    for item in items {
+        let Some(file) = item
+            .get("file")
+            .and_then(Value::as_str)
+            .and_then(|url| url.rsplit('/').next())
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        if !dir.join(file).is_file() {
+            continue;
+        }
+        let entry = json!({
+            "name": cosmetic_field(Some(item), "name", file),
+            "creator": cosmetic_field(Some(item), "creator", "Bamboo Launcher"),
+            "description": cosmetic_field(Some(item), "description", ""),
+            "rarity": cosmetic_field(Some(item), "rarity", "Common"),
+            "slots": item.get("slots").cloned().unwrap_or_else(|| json!(["back"])),
+        });
+        if index.get(file) != Some(&entry) {
+            index.insert(file.to_string(), entry);
+            changed = true;
+        }
+    }
+    if changed {
+        write_shop_index(&index);
+    }
+}
+
+/// Dieselbe Datei über den CDN-Spiegel, falls GitHub raw blockiert ist.
+fn shop_url_variants(url: &str) -> Vec<String> {
+    let mut urls = vec![url.to_string()];
+    if let Some(rest) = url.strip_prefix(SHOP_BASE) {
+        urls.push(format!("{SHOP_CDN_BASE}{rest}"));
+    }
+    urls
+}
+
+/// Ein 200er reicht nicht: manche Netze liefern eine HTML-Sperrseite. Erst ein
+/// gültiger Cosmiq-Container beendet die Suche, sonst kommt der CDN-Spiegel dran.
+fn accepted_shop_package(url: &str, result: Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    match result {
+        Ok(bytes) => cosmetics::read_package(&bytes)
+            .map(|_| bytes)
+            .map_err(|error| format!("{url}: {error}")),
+        Err(error) => Err(format!("{url}: {error}")),
+    }
+}
+
+async fn shop_fetch_package(url: &str) -> Result<Vec<u8>, String> {
+    let mut last_error = String::new();
+    for candidate in shop_url_variants(url) {
+        match accepted_shop_package(&candidate, fetch_bytes(&candidate).await) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+/// Wie `download_to`, aber über den Shop-Spiegel und erst neben die Datei
+/// geschrieben. Ein abgebrochenes Update darf die Bibliotheksfassung nicht
+/// zerstören.
+async fn download_to_shop(url: &str, dest: &Path) -> Result<u64, String> {
+    // Geprüft wird im Spiegel-Loop: eine HTML-Fehlerseite oder ein
+    // abgeschnittenes Paket fällt dort durch und der nächste Host kommt dran.
+    let bytes = shop_fetch_package(url).await?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let temp = dest.with_extension("cosmiq.part");
+    std::fs::write(&temp, &bytes).map_err(|error| error.to_string())?;
+    if let Err(error) = std::fs::rename(&temp, dest) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error.to_string());
+    }
+    Ok(bytes.len() as u64)
+}
+
+/// Lebendiger Katalog, sonst der zuletzt gespeicherte, sonst der
+/// einkompilierte. Ein Ausfall wird immer gemeldet, auch wenn der Shop gefüllt
+/// bleibt – sonst sähe niemand, dass neue Pakete fehlen.
+/// Ein Katalogabruf kostet bei beiden Hosts zusammen bis zu 20 s. Vorschau und
+/// Installieren teilen sich deshalb einen kurzen Speicher-Cache; der Shop
+/// selbst fragt weiterhin live, damit der Aktualisieren-Knopf wirkt.
+static SHOP_CATALOG_MEMORY: Mutex<Option<(std::time::Instant, Value)>> = Mutex::new(None);
+const SHOP_CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn in_memory_shop_catalog() -> Option<Value> {
+    let cache = SHOP_CATALOG_MEMORY.lock().ok()?;
+    let (at, catalog) = cache.as_ref()?;
+    (at.elapsed() < SHOP_CATALOG_TTL).then(|| catalog.clone())
+}
+
+fn remember_shop_catalog(catalog: &Value) {
+    if let Ok(mut cache) = SHOP_CATALOG_MEMORY.lock() {
+        *cache = Some((std::time::Instant::now(), catalog.clone()));
+    }
+}
+
+async fn shop_catalog_cached() -> Value {
+    if let Some(catalog) = in_memory_shop_catalog() {
+        return catalog;
+    }
+    shop_catalog().await
+}
+
 async fn shop_catalog() -> Value {
     let bundled = serde_json::from_str::<Value>(BUNDLED_SHOP_CATALOG)
         .unwrap_or_else(|_| json!({"items": []}));
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(format!("BambooLauncher/{}", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(10))
         .build()
         .unwrap_or_default();
-    match client.get(SHOP_CATALOG_URL).send().await {
-        Ok(response) if response.status().is_success() => match response.json::<Value>().await {
-            Ok(remote)
-                if remote
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .is_some_and(|items| !items.is_empty()) =>
-            {
-                json!({"items": shop_items(&remote), "source": "remote"})
+    let mut failures: Vec<String> = Vec::new();
+    for (index, url) in SHOP_CATALOG_URLS.iter().enumerate() {
+        let label = if index == 0 { "GitHub" } else { "CDN" };
+        match client.get(*url).send().await {
+            Ok(response) if response.status().is_success() => {
+                match response.json::<Value>().await {
+                    Ok(remote)
+                        if remote
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .is_some_and(|items| !items.is_empty()) =>
+                    {
+                        // Der Rohkatalog wird unverändert abgelegt; die
+                        // Oberfläche bekommt die aufbereiteten Einträge.
+                        // Nur GitHub aktualisiert den Platten-Cache: der
+                        // CDN-Spiegel kann Stunden hinterherhinken und darf
+                        // einen frischeren Stand nicht überschreiben.
+                        if index == 0 {
+                            let _ = write_json(&shop_cache_path(), &remote);
+                        }
+                        let items = shop_items(&remote);
+                        remember_shop_metadata(&items);
+                        let via = if index == 0 { "github" } else { "cdn" };
+                        let catalog = json!({"items": items, "source": "remote", "via": via});
+                        remember_shop_catalog(&catalog);
+                        return catalog;
+                    }
+                    Ok(_) => failures.push(format!("{label}: leerer Katalog")),
+                    Err(error) => failures.push(format!("{label}: {error}")),
+                }
             }
-            _ => json!({"items": shop_items(&bundled), "source": "local"}),
-        },
-        Ok(response) => json!({
-            "items": shop_items(&bundled),
-            "source": "local",
-            "error": format!("GitHub antwortet mit HTTP {}.", response.status().as_u16()),
-        }),
-        Err(error) => json!({
-            "items": shop_items(&bundled),
-            "source": "local",
-            "error": format!("GitHub nicht erreichbar: {error}"),
-        }),
+            Ok(response) => failures.push(format!("{label}: HTTP {}", response.status().as_u16())),
+            Err(_) => failures.push(format!("{label}: nicht erreichbar")),
+        }
     }
+    let error = failures.join(" · ");
+    if let Some(cached) = cached_shop_catalog() {
+        let items = shop_items(&cached);
+        remember_shop_metadata(&items);
+        let catalog = json!({"items": items, "source": "cache", "error": error});
+        remember_shop_catalog(&catalog);
+        return catalog;
+    }
+    let items = shop_items(&bundled);
+    remember_shop_metadata(&items);
+    let catalog = json!({"items": items, "source": "local", "error": error});
+    remember_shop_catalog(&catalog);
+    catalog
 }
 
 /// Zusatzdaten zu Paketen, die aus dem Shop stammen. Die `.cosmiq`-Datei
@@ -3284,7 +3739,11 @@ fn cosmetics_library() -> Vec<Value> {
                 .map(|stem| stem.to_string_lossy().to_string())
                 .unwrap_or_else(|| file.clone());
             let meta = index.get(&file);
-            let bytes = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            let valid = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| cosmetics::read_package(&bytes).ok())
+                .is_some();
             Some(json!({
                 "file": file,
                 "name": cosmetic_field(meta, "name", &stem),
@@ -3295,8 +3754,8 @@ fn cosmetics_library() -> Vec<Value> {
                     .and_then(|meta| meta.get("slots"))
                     .cloned()
                     .unwrap_or_else(|| json!(["back"])),
-                "bytes": bytes,
-                "valid": true,
+                "bytes": size,
+                "valid": valid,
             }))
         })
         .collect();
@@ -3325,7 +3784,7 @@ pub async fn cosmetics_install(data: Option<Value>) -> Result<Value, String> {
     let Some(id) = data.get("id").and_then(Value::as_str) else {
         return Err("Kein Shop-Paket ausgewählt.".to_string());
     };
-    let catalog = shop_catalog().await;
+    let catalog = shop_catalog_cached().await;
     let Some(item) = catalog
         .get("items")
         .and_then(Value::as_array)
@@ -3347,8 +3806,13 @@ pub async fn cosmetics_install(data: Option<Value>) -> Result<Value, String> {
     )?;
     let dir = cosmetics_dir();
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    // Vor dem Ersetzen: Kopien, die noch zur bisherigen Bibliotheksfassung
+    // passen, als Launcher-Kopien übernehmen. Sonst blieben sie nach dem
+    // Download für immer auf der alten Fassung.
+    let root = load_rust_settings().game_root;
+    let _ = sync_cosmetics_into_instances_matching(&root, Some(file_name));
     let destination = dir.join(file_name);
-    download_to(url, &destination)
+    download_to_shop(url, &destination)
         .await
         .map_err(|error| format!("Download fehlgeschlagen: {error}"))?;
 
@@ -3364,8 +3828,17 @@ pub async fn cosmetics_install(data: Option<Value>) -> Result<Value, String> {
         }),
     );
     write_shop_index(&index);
-    sync_cosmetics_into_instances(&load_rust_settings().game_root);
-    Ok(json!(cosmetics_library()))
+    let report = sync_cosmetics_into_instances_matching(&root, Some(file_name));
+    Ok(json!({
+        "items": cosmetics_library(),
+        "mirror": {
+            "added": report.added,
+            "updated": report.updated,
+            "removed": report.removed,
+            "kept": report.kept,
+            "failed": report.failed,
+        },
+    }))
 }
 
 #[tauri::command]
@@ -3434,7 +3907,7 @@ pub async fn cosmetics_shop_preview(id: Option<String>) -> Result<Value, String>
     let Some(id) = id.filter(|id| !id.trim().is_empty()) else {
         return Err("Kein Shop-Paket ausgewählt.".to_string());
     };
-    let catalog = shop_catalog().await;
+    let catalog = shop_catalog_cached().await;
     let item = catalog
         .get("items")
         .and_then(Value::as_array)
@@ -3458,7 +3931,7 @@ pub async fn cosmetics_shop_preview(id: Option<String>) -> Result<Value, String>
     )?;
     let bytes = match std::fs::read(cosmetics_dir().join(file)) {
         Ok(bytes) => bytes,
-        Err(_) => fetch_bytes(url).await?,
+        Err(_) => shop_fetch_package(url).await?,
     };
     let package = cosmetics::read_package(&bytes)?;
     let preview = cosmetics::preview(&package, &id)?;
@@ -3665,7 +4138,6 @@ mod image_tests {
 
         std::fs::remove_dir_all(dir).unwrap();
     }
-
 }
 
 #[cfg(test)]
@@ -3727,6 +4199,191 @@ mod content_tests {
         assert_eq!(profile["content"][0]["fileName"], json!("lokal.jar"));
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn content_kind_maps_every_spelling_to_the_folder() {
+        assert_eq!(content_kind("mod"), "mods");
+        assert_eq!(content_kind("mods"), "mods");
+        assert_eq!(content_kind("shader"), "shaderpacks");
+        assert_eq!(content_kind("shaderpacks"), "shaderpacks");
+        assert_eq!(content_kind("resourcepack"), "resourcepacks");
+        assert_eq!(content_kind("datapack"), "datapacks");
+        assert_eq!(content_kind("world"), "saves");
+        assert_eq!(content_kind("unbekannt"), "mods");
+    }
+
+    #[test]
+    fn identified_data_survives_in_the_instance_content_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let instance_dir = dir.path();
+        std::fs::create_dir_all(instance_dir.join("mods")).unwrap();
+        let file = instance_dir.join("mods/sodium-0.6.9.jar");
+        std::fs::write(&file, b"kein zip").unwrap();
+        let (size, modified) = file_size_and_mtime(&file);
+        let mut identities = mods::cache::IdentityCache::load(instance_dir);
+        identities.insert(
+            "mods/sodium-0.6.9.jar".to_string(),
+            size,
+            modified,
+            mods::identify::Identified {
+                source: "modrinth".to_string(),
+                project_id: "AANobbMI".to_string(),
+                slug: "sodium".to_string(),
+                name: "Sodium".to_string(),
+                icon_url: "https://cdn.modrinth.com/sodium.png".to_string(),
+                version_number: "0.6.9".to_string(),
+            },
+        );
+        identities.save(instance_dir);
+
+        // Kein Bestandseintrag: Name, Icon, Slug, Quelle und Version kommen
+        // allein aus der Erkennung und müssen einen Neustart überleben.
+        let (content, mods) = disk_content(instance_dir, None);
+        assert_eq!(mods, 1);
+        assert_eq!(content[0]["name"], json!("Sodium"));
+        assert_eq!(content[0]["slug"], json!("sodium"));
+        assert_eq!(
+            content[0]["iconUrl"],
+            json!("https://cdn.modrinth.com/sodium.png")
+        );
+        assert_eq!(content[0]["projectId"], json!("AANobbMI"));
+        assert_eq!(content[0]["source"], json!("modrinth"));
+        assert_eq!(content[0]["versionNumber"], json!("0.6.9"));
+
+        // Alte Bestände trugen den Dateinamen als Version ein; die erkannte
+        // Version muss ihn ersetzen, sonst stünde für immer der Dateiname in
+        // der Liste.
+        let mut ledger = mods::ModLedger::default();
+        ledger.upsert(mods::ModRecord {
+            file_name: "sodium-0.6.9.jar".to_string(),
+            source: mods::ModSource::Modrinth,
+            project_id: "AANobbMI".to_string(),
+            version_id: "abc".to_string(),
+            version_number: "sodium-0.6.9.jar".to_string(),
+            installed_at: 0,
+            required_by: Vec::new(),
+        });
+        let (content, _) = disk_content(instance_dir, Some(&ledger));
+        assert_eq!(content[0]["versionNumber"], json!("0.6.9"));
+        assert_eq!(content[0]["projectId"], json!("AANobbMI"));
+    }
+
+    #[test]
+    fn a_rewritten_file_is_recognized_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let instance_dir = dir.path();
+        std::fs::create_dir_all(instance_dir.join("mods")).unwrap();
+        let file = instance_dir.join("mods/sodium.jar");
+        std::fs::write(&file, b"kein zip").unwrap();
+        let (size, modified) = file_size_and_mtime(&file);
+        let mut identities = mods::cache::IdentityCache::load(instance_dir);
+        identities.insert(
+            "mods/sodium.jar".to_string(),
+            size,
+            // Ein anderer Stempel steht für einen neu geschriebenen Jar mit
+            // gleicher Größe (Repacker, Kopierer).
+            modified.wrapping_add(1),
+            mods::identify::Identified {
+                source: "modrinth".to_string(),
+                project_id: "AANobbMI".to_string(),
+                slug: "sodium".to_string(),
+                name: "Sodium".to_string(),
+                icon_url: "https://cdn.modrinth.com/sodium.png".to_string(),
+                version_number: "0.6.9".to_string(),
+            },
+        );
+        identities.save(instance_dir);
+
+        // Name und Icon bleiben sichtbar, aber ohne Projekt und Slug, damit
+        // die Erkennung genau einmal neu läuft und den neuen Stempel schreibt.
+        let (content, mods) = disk_content(instance_dir, None);
+        assert_eq!(mods, 1);
+        assert_eq!(content[0]["name"], json!("Sodium"));
+        assert_eq!(
+            content[0]["iconUrl"],
+            json!("https://cdn.modrinth.com/sodium.png")
+        );
+        assert!(content[0].get("slug").is_none());
+        assert!(content[0].get("projectId").is_none());
+    }
+
+    #[test]
+    fn toggling_renames_the_file_and_keeps_the_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let instance_dir = dir.path();
+        std::fs::create_dir_all(instance_dir.join("mods")).unwrap();
+        let file = instance_dir.join("mods/sodium.jar");
+        std::fs::write(&file, b"kein zip").unwrap();
+        let (size, modified) = file_size_and_mtime(&file);
+        let mut identities = mods::cache::IdentityCache::load(instance_dir);
+        identities.insert(
+            "mods/sodium.jar".to_string(),
+            size,
+            modified,
+            mods::identify::Identified {
+                source: "modrinth".to_string(),
+                project_id: "AANobbMI".to_string(),
+                slug: "sodium".to_string(),
+                name: "Sodium".to_string(),
+                icon_url: String::new(),
+                version_number: "0.6.9".to_string(),
+            },
+        );
+        identities.save(instance_dir);
+
+        // Ausschalten: der Loader sieht nur noch `sodium.jar.disabled`.
+        let disabled = toggle_content_file(instance_dir, "mods", "sodium.jar", false).unwrap();
+        assert_eq!(disabled, "sodium.jar.disabled");
+        assert!(!instance_dir.join("mods/sodium.jar").exists());
+        assert!(instance_dir.join("mods/sodium.jar.disabled").is_file());
+        let cache = mods::cache::IdentityCache::load(instance_dir);
+        assert!(
+            cache
+                .get("mods/sodium.jar.disabled", size, modified)
+                .is_some(),
+            "Name und Icon müssen den Schalter überleben"
+        );
+
+        // Einschalten: der Dateiname und der Cache-Eintrag kommen zurück.
+        let enabled =
+            toggle_content_file(instance_dir, "mods", "sodium.jar.disabled", true).unwrap();
+        assert_eq!(enabled, "sodium.jar");
+        assert!(instance_dir.join("mods/sodium.jar").is_file());
+        assert!(!instance_dir.join("mods/sodium.jar.disabled").exists());
+        let cache = mods::cache::IdentityCache::load(instance_dir);
+        assert!(cache.get("mods/sodium.jar", size, modified).is_some());
+    }
+
+    #[test]
+    fn an_html_body_is_rejected_and_a_real_package_is_accepted() {
+        let blocked = accepted_shop_package(
+            "https://raw.githubusercontent.com/x/packages/bird-cape.cosmiq",
+            Ok(b"<html>blocked</html>".to_vec()),
+        );
+        assert!(blocked.is_err());
+
+        let package = include_bytes!("../../BambooCosmetics/packages/bird-cape.cosmiq").to_vec();
+        assert!(
+            accepted_shop_package("https://cdn.jsdelivr.net/x/bird-cape.cosmiq", Ok(package))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn shop_files_get_a_cdn_fallback_and_other_urls_stay_alone() {
+        let urls = shop_url_variants(
+            "https://raw.githubusercontent.com/Borisgamer1/Bamboo-Cosmetics/main/packages/bird-cape.cosmiq",
+        );
+        assert_eq!(urls.len(), 2);
+        assert_eq!(
+            urls[1],
+            "https://cdn.jsdelivr.net/gh/Borisgamer1/Bamboo-Cosmetics@main/packages/bird-cape.cosmiq"
+        );
+        assert_eq!(
+            shop_url_variants("https://example.com/a.cosmiq"),
+            vec!["https://example.com/a.cosmiq".to_string()]
+        );
     }
 
     #[test]
@@ -3806,6 +4463,9 @@ mod content_tests {
         eprintln!("200 Mods (je 60 Zip-Einträge): kalt {cold:?}, warm {warm:?}");
         assert_eq!((cold_mods, warm_mods), (200, 200));
         assert_eq!(cold_items, warm_items);
-        assert!(warm < cold, "Cache war nicht schneller: kalt {cold:?}, warm {warm:?}");
+        assert!(
+            warm < cold,
+            "Cache war nicht schneller: kalt {cold:?}, warm {warm:?}"
+        );
     }
 }

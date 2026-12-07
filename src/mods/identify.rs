@@ -205,13 +205,13 @@ struct CurseForgeLogo {
 
 async fn identify_curseforge(
     candidates: &[Candidate],
-    api_key: Option<String>,
+    keys: Vec<String>,
     base: &str,
 ) -> super::Result<HashMap<String, Identified>> {
-    let Some(api_key) = api_key else {
+    if keys.iter().all(|key| key.trim().is_empty()) {
         return Ok(HashMap::new());
-    };
-    let client = CurseForgeClient::with_base(Some(api_key), base)?;
+    }
+    let client = CurseForgeClient::with_base_keys(keys, base)?;
 
     let fingerprints: Vec<u32> = candidates
         .iter()
@@ -323,10 +323,28 @@ pub async fn identify(
     identify_at(candidates, curseforge_api_key, &IdentifyBases::default()).await
 }
 
+/// Wie [`identify`], aber mit allen mitgelieferten Keys: ein für einzelne
+/// Endpunkte gesperrter Key verhindert die Erkennung nicht.
+pub async fn identify_with_keys(
+    candidates: &[Candidate],
+    curseforge_keys: Vec<String>,
+) -> HashMap<String, Identified> {
+    identify_at_keys(candidates, curseforge_keys, &IdentifyBases::default()).await
+}
+
 /// Wie [`identify`], aber gegen die angegebenen Server.
 pub async fn identify_at(
     candidates: &[Candidate],
     curseforge_api_key: Option<String>,
+    bases: &IdentifyBases,
+) -> HashMap<String, Identified> {
+    identify_at_keys(candidates, curseforge_api_key.into_iter().collect(), bases).await
+}
+
+/// Wie [`identify_at`], aber mit allen Keys.
+pub async fn identify_at_keys(
+    candidates: &[Candidate],
+    curseforge_keys: Vec<String>,
     bases: &IdentifyBases,
 ) -> HashMap<String, Identified> {
     if candidates.is_empty() {
@@ -343,7 +361,7 @@ pub async fn identify_at(
         }
     }
     if let Ok(curseforge) =
-        identify_curseforge(candidates, curseforge_api_key, &bases.curseforge).await
+        identify_curseforge(candidates, curseforge_keys, &bases.curseforge).await
     {
         // Eine Datei hat genau eine Quelle; wer zuerst erkannt wurde, bleibt.
         for (file, identified) in curseforge {

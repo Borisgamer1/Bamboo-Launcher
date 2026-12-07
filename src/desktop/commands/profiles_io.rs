@@ -453,7 +453,7 @@ pub async fn import_profile(data: Value) -> Value {
             return json!({"success": false, "code": "ENOENT", "error": "Datei konnte nicht gelesen werden."});
         }
         let result = ModpackImporter::new(config::default_cache_dir())
-            .with_curseforge_key(ipc::curseforge_api_key())
+            .with_curseforge_keys(ipc::curseforge_api_keys())
             .import(&root, &archive, Some(target))
             .await;
         let _ = std::fs::remove_file(&archive);
@@ -665,7 +665,7 @@ pub async fn update_modpack(data: Value) -> Value {
         return json!({"success": false, "code": "ENOENT", "error": "Datei konnte nicht gelesen werden."});
     }
     let result = ModpackImporter::new(config::default_cache_dir())
-        .with_curseforge_key(ipc::curseforge_api_key())
+        .with_curseforge_keys(ipc::curseforge_api_keys())
         .update(&root, &archive, &folder)
         .await;
     let _ = std::fs::remove_file(&archive);
