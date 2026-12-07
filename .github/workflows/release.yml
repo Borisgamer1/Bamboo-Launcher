@@ -117,10 +117,12 @@ jobs:
           version=$(node -p "require('./tauri.conf.json').version")
           notes="docs/release-notes/v$version.md"
           gh release view "$TAG" >/dev/null 2>&1 && exit 0
+          # Noch nicht "Latest" werden: sonst zeigt releases/latest schon vor
+          # dem Feed-Job auf diese Version und Updater laden ein 404.
           if [ -f "$notes" ]; then
-            gh release create "$TAG" --title "Bamboo Launcher $TAG" --notes-file "$notes"
+            gh release create "$TAG" --title "Bamboo Launcher $TAG" --notes-file "$notes" --latest=false
           else
-            gh release create "$TAG" --title "Bamboo Launcher $TAG" --generate-notes
+            gh release create "$TAG" --title "Bamboo Launcher $TAG" --generate-notes --latest=false
           fi
 
       - name: Pakete hochladen
@@ -234,3 +236,12 @@ jobs:
         run: |
           sleep 10
           node scripts/verify-release.mjs "$TAG" --skip-checksums
+
+      # Erst nachdem Feed und Prüfung stehen, wird das Release "Latest":
+      # ein unvollständiger Feed lässt die vorige Version aktuell.
+      - name: Release als aktuell markieren
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: gh release edit "$TAG" --latest
