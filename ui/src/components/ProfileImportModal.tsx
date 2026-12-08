@@ -21,6 +21,7 @@ import {
   ArrowRight,
 } from "lucide-react";
 import type { Instance } from "./InstancesView";
+import posthog from "../lib/posthog";
 import type {
   ImportPreview,
   ImportFormat,
@@ -218,6 +219,11 @@ export const ProfileImportModal: React.FC<ProfileImportModalProps> = ({
       setImportResult(result);
       setInstances((prev) => [newInstance, ...prev]);
       setStep("complete");
+      posthog.capture('instance_imported', {
+        minecraft_version: newInstance.minecraftVersion,
+        modloader: newInstance.modloader,
+        warning_count: result.warnings?.length ?? 0,
+      });
 
       addToast({
         type: "success",

@@ -15,6 +15,7 @@ import {
 import type { StoreFile, StoreVersion } from "../lib/modVersions";
 import type { DownloadModPayload } from "../electron";
 import { useToast } from "./Toast";
+import posthog from "../lib/posthog";
 import {
   beginBackgroundTask,
   completeBackgroundTask,
@@ -701,6 +702,13 @@ export const ModsView = React.memo(function ModsView({ setActiveTab, searchQuery
       report(92);
 
       if (result?.success) {
+        posthog.capture('content_installed', {
+          content_category: category,
+          source,
+          project_id: mod.project_id,
+          minecraft_version: inst.minecraftVersion,
+          incompatible_fallback: incompatible,
+        });
         // Switching versions replaces every existing entry for the project
         // and removes each old file; otherwise an older jar next to the new one
         // becomes the second row the user sees after an update.

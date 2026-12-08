@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { BambooApi } from '../electron-api'
+import { syncPostHogIdentity } from './posthog'
 
 export interface Account {
   id: string
@@ -139,6 +140,10 @@ export function useAccountSession(): AccountSession {
     writeCachedStatus(status)
   }, [status])
   const account = useMemo(() => accountFromStatus(status), [status])
+
+  useEffect(() => {
+    syncPostHogIdentity(account)
+  }, [account])
 
   return { status, account, unavailable, apply, reload }
 }

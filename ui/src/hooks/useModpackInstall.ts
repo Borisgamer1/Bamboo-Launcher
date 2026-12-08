@@ -20,6 +20,7 @@ import {
   type ModpackLoader,
 } from '../lib/modpackVersions'
 import type { LanguageType } from '../lib/translations'
+import posthog from '../lib/posthog'
 
 function createInstanceId(): string {
   return `inst-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
@@ -193,6 +194,12 @@ export function useModpackInstall({
       }
 
       reportSkippedFiles(result.warnings)
+      posthog.capture('modpack_installed', {
+        project_id: mod.project_id,
+        minecraft_version: result.mcVersion || versionInfo.mcVersion,
+        modloader: result.loader || versionInfo.loader,
+        skipped_file_count: result.warnings?.length ?? 0,
+      })
 
       let defaultRam = 6144
       try {
@@ -272,6 +279,9 @@ export function useModpackInstall({
       installFailure = e instanceof Error ? e.message : 'Modpack-Installation fehlgeschlagen'
       addToast({ type: 'error', message: installFailure })
     } finally {
+      if (installFailure) {
+        posthog.capture('modpack_install_failed', { project_id: mod.project_id })
+      }
       if (backgroundTaskId) {
         if (installFailure) failBackgroundTask(backgroundTaskId, installFailure)
         else completeBackgroundTask(backgroundTaskId)

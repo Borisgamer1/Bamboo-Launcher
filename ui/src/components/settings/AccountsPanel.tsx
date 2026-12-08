@@ -11,6 +11,7 @@ import {
 } from './SettingsPrimitives'
 import { cx, t } from './settingsUtils'
 import { authErrorText } from '../../lib/authErrors'
+import posthog from '../../lib/posthog'
 
 type Busy = 'login' | 'refresh' | 'signout' | 'switch' | 'remove' | null
 
@@ -80,6 +81,9 @@ export function AccountsPanel({
       if (next) session.apply(next)
       await loadAccounts()
       if (next?.signedIn) {
+        posthog.capture('microsoft_sign_in_completed', {
+          token_store_degraded: Boolean(next.tokenStoreDegraded),
+        })
         announceSuccess(
           next.tokenStoreDegraded
             ? t(
@@ -173,6 +177,7 @@ export function AccountsPanel({
     setBusy('signout')
     try {
       const next = await window.electronAPI?.auth.signOut?.(status?.account?.id)
+      if (next && !next.error) posthog.capture('microsoft_sign_out_completed')
       if (next) session.apply(next)
       // Bleibt die Sitzung trotz Abmelden gespeichert, wäre „abgemeldet“
       // gelogen – der nächste Start meldet wieder an.

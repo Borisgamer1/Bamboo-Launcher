@@ -34,6 +34,7 @@ import { ChangelogDialog } from "./components/settings/ChangelogDialog";
 import { LaunchPreflightDialog } from "./components/LaunchPreflightDialog";
 import { shouldShowChangelog, shouldShowTour } from "./lib/onboarding";
 import { requestSettingsTarget } from "./lib/settingsNavigation";
+import posthog from "./lib/posthog";
 
 const Dashboard = React.lazy(() => import("./components/Dashboard").then(m => ({ default: m.Dashboard })));
 const InstancesView = React.lazy(() => import("./components/InstancesView").then(m => ({ default: m.InstancesView })));
@@ -223,6 +224,7 @@ function App() {
       }
     })();
     const changelogPending = seenInStorage !== LAUNCHER_VERSION && shouldShowChangelog(settingsState.onboarding, LAUNCHER_VERSION);
+    posthog.capture('onboarding_finished');
     saveOnboarding({ tourDone: true });
     setOverlayChoice(changelogPending ? "changelog" : null);
   }, [saveOnboarding, settingsState.onboarding]);
