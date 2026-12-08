@@ -17,6 +17,7 @@
     "framer-motion": "^12.42.2",
     "lucide-react": "0.475.0",
     "marked": "^18.1.2",
+    "posthog-js": "^1.458.0",
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
     "skinview3d": "^3.4.2",

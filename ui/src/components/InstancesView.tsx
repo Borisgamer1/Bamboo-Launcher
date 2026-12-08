@@ -17,6 +17,7 @@ import { requestSettingsTarget } from "../lib/settingsNavigation";
 import { mergeKeybinds } from "../lib/keybinds";
 import { fetchVersionMap, VersionMap } from "../lib/versionApi";
 import { useToast } from "./Toast";
+import posthog from "../lib/posthog";
 import { ProfileImportModal } from "./ProfileImportModal";
 import { InstanceContextMenu } from "./instances/InstanceContextMenu";
 import {
@@ -327,6 +328,10 @@ const [newInstanceModloaderVersion, setNewInstanceModloaderVersion] = useState("
       });
       return;
     }
+    posthog.capture('instance_created', {
+      minecraft_version: newInst.minecraftVersion,
+      modloader: newInst.modloader,
+    });
     // The main process is the final authority on folder collisions.
     setInstances(prev => [{ ...newInst, folderName: seeded.folderName ?? folderName }, ...prev]);
     setCreateModalOpen(false);
@@ -393,6 +398,13 @@ const [newInstanceModloaderVersion, setNewInstanceModloaderVersion] = useState("
       });
       return;
     }
+    posthog.capture('instance_deleted', {
+      minecraft_version: instance.minecraftVersion,
+      modloader: instance.modloader,
+      is_modpack: Boolean(instance.isModpack),
+      play_time_ms: instance.playTimeMs || 0,
+      session_count: instance.sessionCount || 0,
+    });
     setInstances(prev => prev.filter(i => i.id !== instance.id));
     setSelectedInstanceId(prev => (prev === instance.id ? null : prev));
     setDeleteConfirmModal(null);

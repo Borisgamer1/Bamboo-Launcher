@@ -12,6 +12,7 @@ import { supportsQuickPlay } from '../lib/quickPlay'
 import { instanceFolderKeyOf } from '../lib/instanceFolders'
 import type { LaunchProgress, PreflightIssue } from '../electron-api'
 import { mainErrorText } from '../lib/mainErrors'
+import posthog, { appLog } from '../lib/posthog'
 
 export interface RunningInstance {
   name: string
@@ -175,9 +176,32 @@ export function useLaunchController({
     void (async () => {
       try {
         await window.electronAPI?.launch.start?.(payload)
+        posthog.capture('game_launch_started', {
+          minecraft_version: target.minecraftVersion,
+          modloader: payload.modLoader,
+          is_modpack: Boolean(target.isModpack),
+          account_type: payload.authData.type,
+          joins_server: Boolean(server),
+          joins_world: Boolean(world),
+        })
+        appLog.info('game launch started', {
+          minecraft_version: target.minecraftVersion,
+          modloader: payload.modLoader,
+          is_modpack: Boolean(target.isModpack),
+        })
         setRunningInstances((prev) => [...prev, { name: target.name, folderName, startedAt: Date.now() }])
       } catch (error) {
         console.warn('[Bamboo] Launch failed', error)
+        posthog.capture('game_launch_failed', {
+          minecraft_version: target.minecraftVersion,
+          modloader: payload.modLoader,
+          stage: 'start_rejected',
+        })
+        appLog.error('game launch rejected', {
+          minecraft_version: target.minecraftVersion,
+          modloader: payload.modLoader,
+          stage: 'start_rejected',
+        })
         setLaunchProgress((prev) => {
           if (!(folderName in prev)) return prev
           const next = { ...prev }
@@ -391,6 +415,14 @@ export function useLaunchController({
       const startedAt = launchStartRef.current.get(data.folderName)
       const elapsed = startedAt ? Math.max(0, Date.now() - startedAt) : 0
       if (startedAt) launchStartRef.current.delete(data.folderName)
+      posthog.capture('game_session_ended', {
+        duration_ms: elapsed,
+        exit_code: data.code,
+        crashed: data.code !== 0,
+      })
+      const sessionAttributes = { duration_ms: elapsed, exit_code: data.code }
+      if (data.code !== 0) appLog.warn('game session ended abnormally', sessionAttributes)
+      else appLog.info('game session ended', sessionAttributes)
 
       setInstances((prev) => prev.map((instance) => {
         const instanceFolder = instanceFolderKeyOf(instance)
@@ -442,6 +474,11 @@ export function useLaunchController({
         return next
       })
       launchStartRef.current.delete(data.folderName)
+      posthog.capture('game_launch_failed', {
+        error_code: data.code,
+        stage: 'launch_failed',
+      })
+      appLog.error('game launch failed', { error_code: data.code, stage: 'launch_failed' })
       endLaunch(data.folderName)
       addToast({
         type: 'error',

@@ -4,6 +4,7 @@ import './index.css'
 import App from './App.tsx'
 import { applyLauncherFont, readLauncherFont } from './lib/launcherFont'
 import { installTauriBridge } from './lib/tauriBridge'
+import './lib/posthog'
 
 // The ported UI talks to electronAPI; Tauri provides that surface.
 installTauriBridge()
